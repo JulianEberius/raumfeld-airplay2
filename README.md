@@ -96,9 +96,10 @@ With `--in-step` a speaker is sent the stream from the audio that will be due wh
 up, `--startup` seconds after it asks for the stream. Speakers don't take the same time every time,
 so for the next six seconds the bridge reads their position counter, which tells when they began to
 play, and leaves out or puts in what they were late or early by; a short jolt may be heard. From
-then on it keeps the stream where it was. When the stream runs off the sender's timing, as after a
-skip, the speakers are started afresh: there is a gap of about a second, then they are in step
-again.
+then on it keeps the stream where it was, and every two minutes it reads the counter again: the
+speakers' clock and the sender's don't run quite alike, and what the speakers drift by is made up
+as well. When the stream runs off the sender's timing, as after a skip, the speakers are started
+afresh: there is a gap of about a second, then they are in step again.
 
 What the counter can't tell is how long after it starts the speakers sound, compared with the other
 speakers. That is `--sound-delay`: larger makes the Raumfeld speakers play earlier. It depends on the

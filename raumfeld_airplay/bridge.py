@@ -360,23 +360,10 @@ class Bridge:
         estimate = timing.StartEstimate(start.at)
         looks: list[tuple[float, float]] = []   # (when, how far the stream was off)
         while not estimate.enough(time.monotonic()):
-            await asyncio.sleep(0.06)
-            if sink.start is not start:
-                return   # started afresh meanwhile: that start is measured instead
             now = time.monotonic()
             looks.append((now, start.off(sink.fed, now)))
-            zone = next((zone for zone in self.zones.values() if zone.leader == sink.id), None)
-            if zone is None:
-                continue
-            before = time.monotonic()
-            try:
-                seconds = await asyncio.to_thread(zone.renderer.position)
-            except Exception as error:
-                log.debug("%s: couldn't read the speakers' position: %s", sink.id, error)
-                continue
-            estimate.reading(seconds, before, time.monotonic())
-        if sink.start is not start:
-            return
+            if not await self.read_counter(sink, start, estimate, now):
+                return   # started afresh meanwhile: that start is measured instead
         if not estimate.known():
             log.info("%s: couldn't tell when the speakers began to play (%d readings); leaving the stream as it is",
                      sink.id, estimate.readings)
@@ -387,11 +374,47 @@ class Bridge:
             log.warning("%s: the speakers began %.2f s after they were handed the stream, %.2f s %s; too far to make up",
                         sink.id, estimate.began - start.at, abs(late), "late" if late > 0 else "early")
             return
-        start.settled = off
+        start.settled, start.zero = off, estimate.began
         log.info("%s: the speakers began %.2f s after they were handed the stream (give or take %.0f ms): %.0f ms %s",
                  sink.id, estimate.began - start.at, estimate.within * 1000, abs(late) * 1000,
                  "late, leaving that much out" if late > 0 else "early, holding the stream back")
         self.move(sink, -late)
+        await self.recount(sink, start)
+
+    async def read_counter(self, sink: LiveSink, start: timing.Start, estimate: timing.StartEstimate,
+                           until: float) -> bool:
+        """Reads the speakers' position counter into `estimate` until `until`, at least once.
+        False if the speakers were started afresh meanwhile."""
+        while True:
+            await asyncio.sleep(0.06)
+            if sink.start is not start:
+                return False
+            zone = next((zone for zone in self.zones.values() if zone.leader == sink.id), None)
+            if zone is not None:
+                before = time.monotonic()
+                try:
+                    seconds = await asyncio.to_thread(zone.renderer.position)
+                except Exception as error:
+                    log.debug("%s: couldn't read the speakers' position: %s", sink.id, error)
+                else:
+                    estimate.reading(seconds, before, time.monotonic())
+            if time.monotonic() >= until:
+                return sink.start is start
+
+    async def recount(self, sink: LiveSink, start: timing.Start) -> None:
+        """Reads the speakers' counter again every two minutes while they play this start, and
+        makes up what they drifted by: their clock and the sender's don't run quite alike."""
+        while sink.start is start:
+            await asyncio.sleep(timing.RECOUNT_EVERY)
+            estimate = timing.StartEstimate(start.at)
+            if not await self.read_counter(sink, start, estimate, time.monotonic() + timing.RECOUNT_SECONDS):
+                return
+            if not estimate.known(few=True):
+                continue
+            if drifted := start.recount(estimate.began):
+                log.info("%s: the speakers have drifted %.0f ms %s; making that up", sink.id, abs(drifted) * 1000,
+                         "behind" if drifted > 0 else "ahead")
+                self.move(sink, -drifted)
 
     async def quiet(self, sink: LiveSink, on: bool) -> None:
         """Turns the sink's room down to almost nothing, or back to where it was: so that the other

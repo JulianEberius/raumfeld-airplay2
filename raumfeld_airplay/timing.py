@@ -9,7 +9,9 @@ nothing before it.
 
 Speakers don't take the same time to start every time: 0.45 to 0.71 s on one system. So after a
 start the bridge reads their position counter, which tells when they began to play, and leaves out
-or puts in that much audio. Afterwards it keeps the stream where it was.
+or puts in that much audio. Afterwards it keeps the stream where it was, and every two minutes it
+reads the counter again: when the speakers' clock runs a little off the sender's, they drift away
+by a few milliseconds a minute, and the counter shows it.
 
 Everything here works on plain numbers; times are monotonic seconds handed in by the caller, so
 the rules can be tested without a speaker or a clock.
@@ -38,6 +40,11 @@ SLOW_ANSWER = 0.3       # a reading that took longer than this says too little
 TOO_FAR = 1.0           # a start found further off than this is left alone: something else is wrong
 KEEP_LOOKS = 10         # once a second: how far the stream has moved, judged by the middle of these
 KEEP_TOLERANCE = 0.03   # seconds it may move before it is put back
+RECOUNT_EVERY = 120.0   # seconds between later readings of the speakers' counter
+RECOUNT_SECONDS = 8.0   # how long the counter is read each time
+RECOUNTS = 3            # drift is judged by the middle of this many readings
+DRIFT_TOLERANCE = 0.04  # seconds the speakers may drift before it is made up
+DRIFT_LIMIT = 0.5       # a counter that moved further than this was started over: it is taken as the new base
 
 
 class Pace:
@@ -88,6 +95,9 @@ class Start:
     settled: float | None = None   # how far the stream was off once the start was measured and made up
     moves: deque[float] = field(default_factory=lambda: deque(maxlen=KEEP_LOOKS))
     looked_at: float = 0.0
+    zero: float | None = None      # when the speakers' counter stood at zero, as found after the start
+    drifts: deque[float] = field(default_factory=lambda: deque(maxlen=RECOUNTS))
+    drift_made_up: float = 0.0
 
     def off(self, fed: int, now: float) -> float:
         """How far the stream has run off the sender's timing since: positive when more audio
@@ -116,6 +126,27 @@ class Start:
         self.moves.clear()
         return moved
 
+    def recount(self, zero: float) -> float:
+        """A later finding of when the speakers' counter stood at zero. It moves when their clock
+        runs off: later when they play slower than the sender sends, so that they fall behind.
+        Returns how far they have drifted behind (negative: ahead) and not yet made up, in
+        seconds, once the middle of three findings says so for sure; else 0."""
+        if self.zero is None:
+            return 0.0
+        drift = zero - self.zero - self.drift_made_up
+        if abs(drift) > DRIFT_LIMIT:
+            # The counter was started over, as when rooms were regrouped: count from here.
+            self.zero, self.drift_made_up = zero, 0.0
+            self.drifts.clear()
+            return 0.0
+        self.drifts.append(drift)
+        middle = statistics.median(self.drifts)
+        if len(self.drifts) < RECOUNTS or abs(middle) <= DRIFT_TOLERANCE:
+            return 0.0
+        self.drift_made_up += middle
+        self.drifts.clear()
+        return middle
+
 
 class StartEstimate:
     """When the speakers began to play a stream, from readings of their position counter.
@@ -139,8 +170,9 @@ class StartEstimate:
         elapsed = now - self.handed_at
         return elapsed > MEASURE_LIMIT or (elapsed > MEASURE_SECONDS and self.readings >= MEASURE_READINGS)
 
-    def known(self) -> bool:
-        return self.readings >= MEASURE_READINGS and self.latest >= self.earliest - 0.1
+    def known(self, few: bool = False) -> bool:
+        """Whether the readings say when the counter stood at zero; `few` for a short look."""
+        return self.readings >= (MEASURE_READINGS // 2 if few else MEASURE_READINGS) and self.latest >= self.earliest - 0.1
 
     @property
     def began(self) -> float:

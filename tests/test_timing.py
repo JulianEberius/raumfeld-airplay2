@@ -178,3 +178,36 @@ class KeepingItThere(unittest.TestCase):
         start.adjusted = 4410 * 4                    # ... on purpose
         self.assertAlmostEqual(start.off(fed, T + 10), 0.0)
         self.assertFalse(start.out_of_step(0.2, T + 10))
+
+
+class Drifting(unittest.TestCase):
+    """The counter stood at zero at T + 0.6 after the start; later findings of that moment move
+    when the speakers' clock runs off the sender's."""
+
+    def measured(self) -> timing.Start:
+        start = timing.Start(at=T, position=0, handed=2.0)
+        start.zero = T + 0.6
+        return start
+
+    def test_made_up_once_three_findings_agree(self) -> None:
+        start = self.measured()
+        self.assertEqual(start.recount(T + 0.65), 0.0)
+        self.assertEqual(start.recount(T + 0.66), 0.0)
+        self.assertAlmostEqual(start.recount(T + 0.67), 0.06, msg="60 ms behind: their clock is slow")
+        for zero in (T + 0.67, T + 0.68, T + 0.66):
+            self.assertEqual(start.recount(zero), 0.0, "made up already")
+
+    def test_ahead_as_well(self) -> None:
+        start = self.measured()
+        self.assertAlmostEqual([start.recount(T + 0.55) for _ in range(3)][-1], -0.05)
+
+    def test_left_alone_within_the_tolerance_and_its_wobble(self) -> None:
+        start = self.measured()
+        for zero in (T + 0.63, T + 0.57, T + 0.62, T + 0.58, T + 0.70):
+            self.assertEqual(start.recount(zero), 0.0)
+
+    def test_a_counter_started_over_is_the_new_base(self) -> None:
+        start = self.measured()
+        self.assertEqual(start.recount(T + 600.0), 0.0)
+        self.assertEqual(start.zero, T + 600.0)
+        self.assertEqual(timing.Start(at=T, position=0, handed=2.0).recount(T + 0.9), 0.0, "not measured: nothing to go by")
