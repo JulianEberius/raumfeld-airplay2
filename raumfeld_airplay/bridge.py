@@ -714,6 +714,14 @@ class Bridge:
                     log.warning("couldn't wake %s: %s", sink.room_name, error)
         url = f"http://{self.own_ip}:{self.settings.port}{self.sinks[leader].path}"
         for sink in sinks:
+            known = sink.volume
+            if known is None and self.settings.hold_quiet and self.settings.in_step:
+                try:   # not set by its sender yet: hold it down from what the room has
+                    known = renderer.room_volume(sink.room_udn)
+                except Exception as error:
+                    log.debug("%s: couldn't read the room's volume: %s", sink.id, error)
+                if known is not None:
+                    sink.volume = known
             if sink.volume is not None:
                 volume = sink.volume
                 if self.settings.hold_quiet and self.settings.in_step:
@@ -780,7 +788,18 @@ class Bridge:
                     log.warning("restarting playback on %s", "+".join(sorted(key)))
                     forced.add(key)
                 # A planned zone that keeps this one's stream and some of its rooms takes over: no stop.
-                elif not any(leader == zone.leader and key & other for other, leader in plan.items()):
+                # In step, it is started afresh all the same: the rooms it gained play what the zone
+                # plays as Raumfeld has it, a start nobody measured, and the measurement going on is
+                # for a zone that is gone. A fresh start is measured and made up (and held down).
+                elif any(leader == zone.leader and key & other for other, leader in plan.items()):
+                    if self.settings.in_step:
+                        for other, leader in plan.items():
+                            if leader == zone.leader and key & other and other != key:
+                                log.info("%s: %s join the zone; starting it afresh, in step", zone.leader,
+                                         " + ".join(self.sinks[i].room_name for i in sorted(other - key)))
+                                forced.add(other)
+                                self.sinks[zone.leader].start = None
+                else:
                     try:
                         await asyncio.to_thread(self.stop_zone, zone)
                     except OSError as error:
