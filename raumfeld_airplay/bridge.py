@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from . import archive, shairport, streaming
 from .model import Sink, plan_zones
 from .raumfeld import HOST_PORT, RaumfeldHost, Room, discover_host
+from .shairport import PIPE_AHEAD
 from .store import Identity, Store
 from .streaming import Listener
 from .upnp import PAUSED_STATE, PLAYING_STATES, STOPPED_STATES, Renderer
@@ -52,6 +53,7 @@ class Settings:
     discover_interval: float = 10.0  # seconds between looks at the rooms
     title: str = "AirPlay"          # what the speakers show as playing
     format: str = "mp3"             # what the speakers are sent: one of streaming.FORMATS
+    lead: float = PIPE_AHEAD        # seconds before it is due that shairport-sync hands audio over
     archive: str = ""               # where complete tracks are archived as files; none if empty
 
 
@@ -297,7 +299,8 @@ class Bridge:
             loop.add_reader(fd, handler, fd, sink)
         sink.tasks = [asyncio.ensure_future(self.run_encoder(sink)), asyncio.ensure_future(self.run_shairport(sink))]
         if self.settings.archive:
-            sink.recorder = archive.Recorder(self.settings.archive, archive.FileWriter, self.archiving)
+            sink.recorder = archive.Recorder(self.settings.archive, archive.FileWriter, self.archiving,
+                                             lead=self.settings.lead - (PIPE_AHEAD - archive.AUDIO_LEAD))
         self.sinks[sink.id] = sink
         log.info("%s: AirPlay speaker %r added (port %d)", sink.id, room.name, sink.port)
 
@@ -323,7 +326,7 @@ class Bridge:
         while True:
             with open(sink.conf, "w") as file:
                 file.write(shairport.configuration(sink.room_name, sink.port, sink.offset, sink.id, sink.fifo,
-                                                   sink.metadata_fifo, self.settings.hook_dir))
+                                                   sink.metadata_fifo, self.settings.hook_dir, self.settings.lead))
             started = time.monotonic()
             sink.process = await asyncio.create_subprocess_exec(
                 self.settings.shairport, "-c", sink.conf, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)

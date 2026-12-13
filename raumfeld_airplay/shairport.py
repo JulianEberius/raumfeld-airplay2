@@ -28,16 +28,20 @@ _ITEM = re.compile(rb'<item><type>([0-9a-f]{8})</type><code>([0-9a-f]{8})</code>
                    rb'(?:\s*<data encoding="base64">\s*([^<]*)</data>)?\s*</item>')
 
 
-# How far ahead of playing it shairport-sync writes audio into the pipe. 1.0 is its own default
-# for pipes; it is set here so that the archive's timing doesn't change with that default.
+# How far ahead of playing it shairport-sync writes audio into the pipe, unless the bridge is told
+# another lead. 1.0 is its own default for pipes; it is set here so that the archive's timing
+# doesn't change with that default.
 PIPE_AHEAD = 1.0
 
 
 def configuration(name: str, port: int, device_id_offset: int, tag: str, fifo: str, metadata_fifo: str,
-                  hook_dir: str) -> str:
-    """The configuration file of one instance: the AirPlay speaker `name`, whose audio goes into `fifo`.
-    `tag` names the instance on D-Bus and tells the hooks which sink they report for."""
+                  hook_dir: str, lead: float = PIPE_AHEAD) -> str:
+    """The configuration file of one instance: the AirPlay speaker `name`, whose audio goes into `fifo`
+    `lead` seconds before it is due. `tag` names the instance on D-Bus and tells the hooks which
+    sink they report for."""
     name = name.replace("\\", " ").replace('"', "'")
+    # To write audio further ahead than its default, shairport-sync has to have it decoded that far ahead.
+    decoded = f"\n\taudio_decoded_buffer_desired_length_in_seconds = {lead + 1.0};" if lead > PIPE_AHEAD else ""
     return f'''// Written by the Raumfeld bridge for the room "{name}". Changes here are overwritten.
 general =
 {{
@@ -47,7 +51,7 @@ general =
 	dbus_nametag = "{tag}";
 	output_backend = "pipe";
 	ignore_volume_control = "yes";
-	audio_backend_buffer_desired_length_in_seconds = {PIPE_AHEAD};
+	audio_backend_buffer_desired_length_in_seconds = {lead};{decoded}
 	run_this_when_volume_is_set = "{hook_dir}/volume-hook {tag}";
 }};
 sessioncontrol =

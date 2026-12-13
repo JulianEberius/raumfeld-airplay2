@@ -67,6 +67,7 @@ OPTIONS="--max-volume 70 --format flac"
 |---|---|---|
 | `--max-volume N` | 50 | Raumfeld volume (0 to 100) at full AirPlay volume |
 | `--format flac\|mp3` | flac, as installed | What the speakers are sent |
+| `--lead SECONDS` | 1 | How long before it is due the bridge gets the audio from shairport-sync |
 | `--host ADDRESS` | found over SSDP | The Raumfeld host's IP address |
 | `--grace SECONDS` | 60 | How long a room may be missing before its AirPlay speaker is removed |
 | `--archive DIRECTORY` | off | Archive every track heard whole; see [Archive](#archive) |

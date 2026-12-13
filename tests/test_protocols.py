@@ -197,6 +197,13 @@ class Shairport(unittest.TestCase):
                      'run_this_when_volume_is_set = "/opt/raumfeld-airplay/volume-hook kuecheones";',
                      '"/opt/raumfeld-airplay/event-hook kuecheones active-ends";'):
             self.assertIn(line, conf)
+        self.assertIn("audio_backend_buffer_desired_length_in_seconds = 1.0;", conf)
+        self.assertNotIn("audio_decoded_buffer", conf, "shairport-sync's own default will do")
+
+    def test_configuration_with_a_longer_lead(self) -> None:
+        conf = shairport.configuration("Küche", 7000, 0, "kueche", "/run/x/kueche", "/run/x/kueche.meta", "/opt/x", lead=2.5)
+        self.assertIn("audio_backend_buffer_desired_length_in_seconds = 2.5;", conf)
+        self.assertIn("audio_decoded_buffer_desired_length_in_seconds = 3.5;", conf, "decoded further ahead than it is written")
 
     def test_remote_command(self) -> None:
         self.assertEqual(shairport.remote_command("wohnzimmer", "SetAirplayVolume", "d", "-15.00"),
