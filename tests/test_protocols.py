@@ -162,6 +162,19 @@ class UPnP(unittest.TestCase):
         self.assertEqual(headers["SOAPACTION"], '"urn:schemas-upnp-org:service:AVTransport:1#LeaveStandby"')
         self.assertIn(b"<InstanceID>0</InstanceID><Room>uuid:living</Room>", body)
 
+    def test_position(self) -> None:
+        def answer(rel_time: str) -> upnp.Renderer:
+            def post(url: str, body: bytes, headers: dict[str, str]) -> bytes:
+                return (b'<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>'
+                        b'<u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
+                        b'<Track>1</Track><RelTime>' + rel_time.encode() + b'</RelTime>'
+                        b'</u:GetPositionInfoResponse></s:Body></s:Envelope>')
+            return upnp.Renderer("http://192.168.0.65:50690/zone-1.xml", fetch=lambda url: DESCRIPTION, post=post)
+
+        self.assertEqual(answer("0:00:07").position(), 7)
+        self.assertEqual(answer("1:02:03.500").position(), 3723)
+        self.assertIsNone(answer("NOT_IMPLEMENTED").position())
+
     def test_stream_metadata_escapes(self) -> None:
         didl = upnp.stream_didl("http://pi:8090/stream/a.mp3?x=1&y=2", "Rock & Roll", streaming.MP3.protocol_info)
         self.assertIn("Rock &amp; Roll", didl)
@@ -197,6 +210,13 @@ class Shairport(unittest.TestCase):
                      'run_this_when_volume_is_set = "/opt/raumfeld-airplay/volume-hook kuecheones";',
                      '"/opt/raumfeld-airplay/event-hook kuecheones active-ends";'):
             self.assertIn(line, conf)
+        self.assertIn("audio_backend_buffer_desired_length_in_seconds = 1.0;", conf)
+        self.assertNotIn("audio_decoded_buffer", conf, "shairport-sync's own default will do")
+
+    def test_configuration_with_a_longer_lead(self) -> None:
+        conf = shairport.configuration("Küche", 7000, 0, "kueche", "/run/x/kueche", "/run/x/kueche.meta", "/opt/x", lead=2.5)
+        self.assertIn("audio_backend_buffer_desired_length_in_seconds = 2.5;", conf)
+        self.assertIn("audio_decoded_buffer_desired_length_in_seconds = 3.5;", conf, "decoded further ahead than it is written")
 
     def test_remote_command(self) -> None:
         self.assertEqual(shairport.remote_command("wohnzimmer", "SetAirplayVolume", "d", "-15.00"),
@@ -282,6 +302,78 @@ class Flac(unittest.TestCase):
         listener = streaming.Listener("192.168.0.65", streaming.MP3)
         listener.offer(b"anything")
         self.assertEqual(listener.queue.get_nowait(), b"anything")
+
+
+class FlacFrames(unittest.TestCase):
+    """Finding where frames begin in the encoder's stream, so that a speaker can be started at any of them."""
+
+    # The first bytes of frames as ffmpeg wrote them (1152 samples, 44.1 kHz, stereo): what every
+    # header has, the frame's number, the header's checksum. The number takes 1 to 3 bytes here.
+    HEADERS = {0: "fff839a800e1", 1: "fff839a801e6", 127: "fff839a87f9b", 128: "fff839a8c280e7",
+               2047: "fff839a8dfbfe4", 2048: "fff839a8e0a08009"}
+    SHORT_LAST = "fff879a8e0a3b803efce"   # frame 2296, the stream's last: it spells out its own, smaller block size
+
+    @staticmethod
+    def frame(number: int, body: bytes = bytes(40)) -> bytes:
+        return bytes.fromhex(FlacFrames.HEADERS[number]) + body
+
+    def test_the_number_of_the_frame_data_begins_with(self) -> None:
+        for number in self.HEADERS:
+            self.assertEqual(streaming.flac_frame_number(self.frame(number)), number)
+        self.assertEqual(streaming.flac_frame_number(bytes.fromhex(self.SHORT_LAST) + bytes(40)), 2296)
+
+    def test_what_only_looks_like_a_frame_is_none(self) -> None:
+        self.assertIsNone(streaming.flac_frame_number(b"\xff\xf8" + bytes(40)), "the checksum is wrong")
+        damaged = bytearray(self.frame(128))
+        damaged[5] ^= 0x01
+        self.assertIsNone(streaming.flac_frame_number(bytes(damaged)))
+        self.assertIsNone(streaming.flac_frame_number(bytes(40)), "no frame begins here")
+        self.assertIsNone(streaming.flac_frame_number(self.frame(2048)[:6]), "cut off inside the header")
+
+    def test_the_block_size_is_in_the_header(self) -> None:
+        header = bytes.fromhex("664c614300000022" + "0480" + "0480") + bytes(30)
+        self.assertEqual(streaming.flac_block_size(header), streaming.FLAC_BLOCK_SIZE)
+        self.assertEqual(streaming.flac_block_size(b"fLaC"), 0)
+        self.assertIn(str(streaming.FLAC_BLOCK_SIZE), streaming.FLAC.encoder, "the encoder is asked for that size")
+
+    def test_a_piece_of_the_stream_is_cut_where_frames_begin(self) -> None:
+        data = b"end of frame 126" + self.frame(127) + self.frame(128)
+        self.assertEqual(streaming.split_frames(data, 126),
+                         [(b"end of frame 126", None), (self.frame(127), 127), (self.frame(128), 128)])
+        self.assertEqual(streaming.split_frames(self.frame(0) + self.frame(1), None), [(self.frame(0), 0), (self.frame(1), 1)])
+
+    def test_a_frame_counts_only_if_its_number_follows_on(self) -> None:
+        # Frame 0's header inside frame 127's audio: a look-alike, checksum and all.
+        look_alike = self.frame(127, b"audio" + self.frame(0) + b"more audio")
+        self.assertEqual(streaming.split_frames(look_alike + self.frame(128), 126), [(look_alike, 127), (self.frame(128), 128)])
+        # A frame that was missed, its header cut in two by the end of a read, doesn't stop the count.
+        self.assertEqual(streaming.split_frames(self.frame(2048), 2046), [(self.frame(2048), 2048)])
+
+    def test_pieces_add_up_to_the_stream(self) -> None:
+        stream = b"".join(self.frame(number, bytes([number % 251]) * 300) for number in (0, 1, 127, 128))
+        for size in (7, 64, 301, 5000):
+            last: int | None = None
+            rebuilt, numbers = b"", []
+            for start in range(0, len(stream), size):
+                for piece, number in streaming.split_frames(stream[start:start + size], last):
+                    rebuilt += piece
+                    if number is not None:
+                        numbers.append(number)
+                        last = number
+            self.assertEqual(rebuilt, stream)
+            self.assertEqual(numbers, sorted(set(numbers)), "in order, none twice")
+
+    def test_a_speaker_can_be_started_at_the_frame_that_holds_a_sample(self) -> None:
+        recent = streaming.RecentStream(2.0)
+        recent.add(b"tail of a frame", 100.0)
+        for index, number in enumerate((127, 128)):
+            recent.add(self.frame(number), 100.0 + index, number * streaming.FLAC_BLOCK_SIZE)
+        recent.add(b"rest of frame 128", 101.5)
+        self.assertEqual(recent.starting_at(127 * 1152 + 1), ([self.frame(128), b"rest of frame 128"], 128 * 1152))
+        self.assertEqual(recent.starting_at(0), ([self.frame(127), self.frame(128), b"rest of frame 128"], 127 * 1152))
+        self.assertEqual(recent.starting_at(129 * 1152), ([], None), "not there yet")
+        self.assertEqual(recent.since(101.5), [b"tail of a frame", self.frame(127), self.frame(128), b"rest of frame 128"],
+                         "by time, as before")
 
 
 class Titles(unittest.TestCase):

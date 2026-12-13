@@ -14,13 +14,16 @@ import asyncio
 import logging
 import os
 import socket
+import statistics
 import time
 import urllib.parse
+from collections import deque
 from dataclasses import dataclass
 
-from . import archive, shairport, streaming
+from . import archive, shairport, streaming, timing
 from .model import Sink, plan_zones
 from .raumfeld import HOST_PORT, RaumfeldHost, Room, discover_host
+from .shairport import PIPE_AHEAD
 from .store import Identity, Store
 from .streaming import Listener
 from .upnp import PAUSED_STATE, PLAYING_STATES, STOPPED_STATES, Renderer
@@ -31,6 +34,8 @@ LOCAL_ADDRESSES = ("127.0.0.1", "::1")
 SPEAKERS_SETTLE = 10.0   # how long speakers told to play may report being stopped before they start
 NO_CONTENT = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
 NOT_FOUND = b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+QUIET_VOLUME = 2   # how far /quiet turns a room down: hardly heard, but not off
+HOLD_MARGIN = 0.3  # with --hold-quiet: seconds after a correction is due to be heard before the rooms come back
 
 
 @dataclass(frozen=True)
@@ -52,13 +57,19 @@ class Settings:
     discover_interval: float = 10.0  # seconds between looks at the rooms
     title: str = "AirPlay"          # what the speakers show as playing
     format: str = "mp3"             # what the speakers are sent: one of streaming.FORMATS
+    lead: float = PIPE_AHEAD        # seconds before it is due that shairport-sync hands audio over
+    in_step: bool = False           # start the speakers at the audio due when they play, see timing
+    startup: float = 0.6            # how long the speakers take from being handed a stream to playing it
+    sound_delay: float = 0.0        # how long after their position counter starts the speakers sound
+    hold_quiet: bool = False        # with in_step: keep the rooms down after a start until it is made up
     archive: str = ""               # where complete tracks are archived as files; none if empty
 
 
 class LiveSink(Sink):
     """A sink with what it takes to run it: its shairport-sync, FIFOs, encoder and listeners."""
 
-    def __init__(self, identity: Identity, room: Room, run_dir: str, fmt: streaming.Format) -> None:
+    def __init__(self, identity: Identity, room: Room, run_dir: str, fmt: streaming.Format,
+                 history: float = streaming.HEAD_START) -> None:
         super().__init__(identity.id, room.udn, room.name)
         self.port = identity.port
         self.offset = identity.offset
@@ -72,8 +83,19 @@ class LiveSink(Sink):
         self.encoder: asyncio.subprocess.Process | None = None   # its ffmpeg
         self.tasks: list[asyncio.Task[None]] = []
         self.fds: list[int] = []
-        self.listeners: set[Listener] = set()
-        self.recent = streaming.RecentStream()   # the stream's last seconds, a head start for new listeners
+        self.listeners: set[Listener] = set()   # the speakers fetching the stream
+        self.taps: set[Listener] = set()        # others listening in, as when measuring: they change nothing
+        self.quieted: int | None = None         # the room's volume before /quiet turned it down
+        self.holding = False                    # turned down by --hold-quiet until its start is made up
+        self.recent = streaming.RecentStream(history)   # the stream's last seconds, a head start for new listeners
+        # For starting the speakers in step:
+        self.pace = timing.Pace()
+        self.fed = 0                # PCM bytes fed to the encoder since it started: where the stream has got to
+        self.block_size = 0         # samples per frame of the encoder's FLAC stream, once its header is known
+        self.last_frame: int | None = None   # number of the last frame the encoder handed over
+        self.start: timing.Start | None = None   # the last start of the speakers in step
+        self.leave_out = 0          # PCM bytes of what comes next still to be left out of the stream
+        self.too_far_at = 0.0       # when a start was last found too far off and started afresh
         self.listener_ended: tuple[float, str, int, str] | None = None   # when, who, bytes sent, how
         self.renamed = False        # its shairport-sync was stopped to take the room's new name
         self.flushed = True         # the encoder holds no leftover audio from before a pause
@@ -113,6 +135,7 @@ class Bridge:
         self.retry_after = 0.0                          # no new attempt before this time, after a failed one
         self.stats_since = time.monotonic()
         self.archiving: set[str] = set()                # tracks being archived, by any speaker
+        self.startups: dict[frozenset[str], deque[float]] = {}   # what the speakers of each zone took to start
 
     # ------------------------------------------------------------ audio and metadata in
 
@@ -131,7 +154,9 @@ class Bridge:
             return
         if not data:
             return
-        sink.audio_arrived(time.monotonic())
+        now = time.monotonic()
+        sink.audio_arrived(now)
+        sink.pace.arrived(len(data), now)
         sink.flushed = False
         sink.stats["bytes"] += len(data)
         if log.isEnabledFor(logging.DEBUG):   # the level is only reported in the verbose statistics
@@ -160,10 +185,25 @@ class Bridge:
     def feed(self, sink: LiveSink, pcm: bytes) -> None:
         """PCM on its way to the sink's listeners, through its encoder."""
         if sink.encoder and sink.encoder.returncode is None and sink.encoder.stdin:
+            if sink.leave_out:
+                cut = min(sink.leave_out, len(pcm)) & -streaming.FRAME_BYTES
+                sink.leave_out -= cut
+                if sink.start:
+                    sink.start.adjusted += cut
+                pcm = pcm[cut:]
             sink.encoder.stdin.write(pcm)
+            sink.fed += len(pcm)
 
     def broadcast(self, sink: LiveSink, data: bytes) -> None:
-        sink.recent.add(data, time.monotonic())
+        now = time.monotonic()
+        if sink.block_size and self.settings.in_step:
+            # Remembered frame by frame, so that a speaker can be started at any frame.
+            for piece, frame in streaming.split_frames(data, sink.last_frame):
+                if frame is not None:
+                    sink.last_frame = frame
+                sink.recent.add(piece, now, None if frame is None else frame * sink.block_size)
+        else:
+            sink.recent.add(data, now)
         for listener in list(sink.listeners):
             if not listener.offer(data, sink.stream_header):
                 log.warning("%s: listener %s stopped reading; dropping it", sink.id, listener.peer)
@@ -172,6 +212,10 @@ class Bridge:
                 for zone in self.zones.values():
                     if zone.leader == sink.id:
                         zone.restart = True
+        for tap in list(sink.taps):
+            if not tap.offer(data, sink.stream_header):
+                sink.taps.discard(tap)
+                tap.abandon()
 
     async def run_encoder(self, sink: LiveSink) -> None:
         """Keeps the sink's ffmpeg running and passes what it produces on to the listeners."""
@@ -181,6 +225,7 @@ class Bridge:
             assert sink.encoder.stdout
             sink.stream_header, beginning = b"", b""
             sink.recent.clear()   # begins with another header
+            sink.fed, sink.block_size, sink.last_frame, sink.start, sink.leave_out = 0, 0, None, None, 0
             # Large reads, so that what is passed on begins where the encoder began a frame.
             while data := await sink.encoder.stdout.read(65536):
                 if self.format.has_header and not sink.stream_header:
@@ -190,6 +235,7 @@ class Bridge:
                     if length is None:
                         continue
                     sink.stream_header, data = beginning[:length], beginning[length:]
+                    sink.block_size = streaming.flac_block_size(sink.stream_header)
                     if not data:
                         continue
                 self.broadcast(sink, data)
@@ -210,7 +256,25 @@ class Bridge:
             stream_of = next((sink for sink in self.sinks.values() if sink.path == path), None)
             sink = self.sinks.get(query.get("sink", ""))
             if stream_of:
-                await self.serve_stream(stream_of, method, writer, peer, streaming.wants_titles(request))
+                await self.serve_stream(stream_of, method, writer, peer, streaming.wants_titles(request), "tap" in query)
+            elif path == "/nudge" and local and sink:       # for measuring: ?ms=N plays the sink's stream N ms later
+                try:
+                    later = float(query.get("ms", "")) / 1000
+                except ValueError:
+                    writer.write(NOT_FOUND)
+                else:
+                    log.info("%s: playing the stream %.0f ms %s, as asked", sink.id, abs(later) * 1000, "later" if later > 0 else "earlier")
+                    self.move(sink, later)
+                    writer.write(NO_CONTENT)
+            elif path == "/again" and local and sink:       # for measuring: starts the sink's speakers afresh
+                for zone in self.zones.values():
+                    if zone.leader == sink.id:
+                        log.info("%s: starting the speakers afresh, as asked", sink.id)
+                        zone.restart, sink.start = True, None
+                writer.write(NO_CONTENT)
+            elif path == "/quiet" and local and sink:       # for measuring: ?on=1 turns the room down, ?on=0 back
+                asyncio.ensure_future(self.quiet(sink, query.get("on") == "1"))
+                writer.write(NO_CONTENT)
             elif path == "/volume" and local and sink:      # from volume-hook
                 asyncio.ensure_future(self.sender_set_volume(sink, query.get("airplay", "")))
                 writer.write(NO_CONTENT)
@@ -232,19 +296,27 @@ class Bridge:
             writer.close()
 
     async def serve_stream(self, sink: LiveSink, method: str, writer: asyncio.StreamWriter, peer: str,
-                           titles: bool) -> None:
+                           titles: bool, tap: bool = False) -> None:
+        """Sends the sink's stream to speakers that fetch it, or to someone listening in (`tap`):
+        that one gets what comes next and changes nothing, so that the speakers carry on as before."""
         writer.write(streaming.stream_response(self.format, titles, self.settings.title))
         if method == "HEAD":
             return
         listener = Listener(peer, self.format, titles)
         log.debug("%s: listener connected: %s%s", sink.id, peer, ", wants track titles" if titles else "")
         playing = any(zone.leader == sink.id for zone in self.zones.values())
-        if not playing and not self.lock.locked() and sink.play_key_pressed(time.monotonic()):
+        if not tap and not playing and not self.lock.locked() and sink.play_key_pressed(time.monotonic()):
             log.info("%s: play pressed on the speakers; asking the sender to play", sink.id)
             asyncio.ensure_future(self.remote(sink, "Play"))
-        for chunk in sink.recent.since(time.monotonic()):
+        if tap:
+            chunks: list[bytes] = []
+        elif self.settings.in_step:
+            chunks = await self.start_in_step(sink, peer)
+        else:
+            chunks = sink.recent.since(time.monotonic())
+        for chunk in chunks:
             listener.offer(chunk, sink.stream_header)
-        sink.listeners.add(listener)
+        (sink.taps if tap else sink.listeners).add(listener)
         how = "ended by the bridge"
         try:
             while (data := await listener.queue.get()) is not None:
@@ -258,12 +330,206 @@ class Bridge:
         except ConnectionError as error:
             how = f"closed by the speakers ({error.__class__.__name__})"
         finally:
-            sink.listener_ended = (time.monotonic(), peer, listener.sent, how)
-            sink.listeners.discard(listener)
-            for zone in self.zones.values():
-                if zone.leader == sink.id:
-                    zone.last_listener = time.monotonic()
+            sink.taps.discard(listener)
+            if not tap:
+                sink.listener_ended = (time.monotonic(), peer, listener.sent, how)
+                sink.listeners.discard(listener)
+                for zone in self.zones.values():
+                    if zone.leader == sink.id:
+                        zone.last_listener = time.monotonic()
             log.debug("%s: listener gone: %s after %d bytes", sink.id, peer, listener.sent)
+
+    # ------------------------------------------------------------ in step with other AirPlay 2 speakers
+
+    async def start_in_step(self, sink: LiveSink, peer: str) -> list[bytes]:
+        """What to send speakers that fetch the sink's stream: the audio from what will be due when
+        they will have started up, `startup` seconds from now. Waits first, for a moment at most,
+        until the audio flows evenly: while the sender delivers its lead the newest audio isn't
+        the audio due `lead` seconds from now."""
+        began = time.monotonic()
+        while time.monotonic() - began < timing.SETTLE_LIMIT and not sink.pace.steady(time.monotonic()):
+            await asyncio.sleep(0.02)
+        now = time.monotonic()
+        newest = sink.fed // streaming.FRAME_BYTES
+        startup = timing.startup(self.startups.get(self.zone_key(sink), ()), self.settings.startup, self.settings.lead)
+        chunks, begins = sink.recent.starting_at(timing.start_sample(newest, self.settings.lead, startup))
+        handed = 0.0 if begins is None else (newest - begins) / streaming.RATE
+        sink.start, sink.leave_out = timing.Start(now, sink.fed, handed), 0
+        log.debug("%s: starting %s in step after waiting %.2f s for the audio to flow evenly, with the last %.2f s "
+                  "for a start-up of %.2f s", sink.id, peer, now - began, handed, startup)
+        if self.settings.hold_quiet:
+            asyncio.ensure_future(self.hold(sink))
+        asyncio.ensure_future(self.measure_start(sink, sink.start))
+        return chunks
+
+    async def measure_start(self, sink: LiveSink, start: timing.Start) -> None:
+        """Finds out when the speakers really began to play after `start`, from their position
+        counter, and leaves out or puts in that much audio, so that they are in step whatever
+        time they took. Then keeps the stream where it was, see keep_in_step."""
+        estimate = timing.StartEstimate(start.at)
+        looks: list[tuple[float, float]] = []   # (when, how far the stream was off)
+        while not estimate.enough(time.monotonic()):
+            now = time.monotonic()
+            looks.append((now, start.off(sink.fed, now)))
+            if not await self.read_counter(sink, start, estimate, now):
+                return   # started afresh meanwhile: that start is measured instead
+        if not estimate.known():
+            log.info("%s: couldn't tell when the speakers began to play (%d readings); leaving the stream as it is",
+                     sink.id, estimate.readings)
+            if self.settings.hold_quiet:
+                asyncio.ensure_future(self.release(sink, start, 0.0))
+            return
+        off = statistics.median(off for at, off in looks if at >= looks[-1][0] - 2.5)   # it wobbles from moment to moment
+        late = timing.lateness(estimate.began, start, self.settings.lead, self.settings.sound_delay, off)
+        # What they took, counted to their sound, is what the next start of this zone goes by.
+        self.startups.setdefault(self.zone_key(sink), deque(maxlen=timing.STARTUPS)).append(
+            estimate.began - start.at + self.settings.sound_delay)
+        if abs(late) > timing.TOO_FAR:
+            zone = next((zone for zone in self.zones.values() if zone.leader == sink.id), None)
+            again = time.monotonic() - sink.too_far_at < timing.TOO_FAR_AGAIN
+            log.warning("%s: the speakers began %.2f s after they were handed the stream, %.2f s %s; %s", sink.id,
+                        estimate.began - start.at, abs(late), "late" if late > 0 else "early",
+                        "too far to make up, and so was the last start: leaving them" if again or zone is None
+                        else "too far to make up: starting them afresh")
+            if zone is not None and not again:
+                sink.too_far_at = time.monotonic()
+                zone.restart, sink.start = True, None   # held on: the new start is measured and released
+            elif self.settings.hold_quiet:
+                asyncio.ensure_future(self.release(sink, start, 0.0))
+            return
+        start.settled, start.zero = off, estimate.began
+        log.info("%s: the speakers began %.2f s after they were handed the stream (give or take %.0f ms): %.0f ms %s",
+                 sink.id, estimate.began - start.at, estimate.within * 1000, abs(late) * 1000,
+                 "late, leaving that much out" if late > 0 else "early, holding the stream back")
+        self.move(sink, -late)
+        if self.settings.hold_quiet:
+            # what is fed now is heard about `lead` seconds later
+            asyncio.ensure_future(self.release(sink, start, self.settings.lead + HOLD_MARGIN))
+        await self.recount(sink, start)
+
+    async def read_counter(self, sink: LiveSink, start: timing.Start, estimate: timing.StartEstimate,
+                           until: float) -> bool:
+        """Reads the speakers' position counter into `estimate` until `until`, at least once.
+        False if the speakers were started afresh meanwhile."""
+        while True:
+            await asyncio.sleep(0.06)
+            if sink.start is not start:
+                return False
+            zone = next((zone for zone in self.zones.values() if zone.leader == sink.id), None)
+            if zone is not None:
+                before = time.monotonic()
+                try:
+                    seconds = await asyncio.to_thread(zone.renderer.position)
+                except Exception as error:
+                    log.debug("%s: couldn't read the speakers' position: %s", sink.id, error)
+                else:
+                    estimate.reading(seconds, before, time.monotonic())
+            if time.monotonic() >= until:
+                return sink.start is start
+
+    async def recount(self, sink: LiveSink, start: timing.Start) -> None:
+        """Reads the speakers' counter again every two minutes while they play this start, and
+        makes up what they drifted by: their clock and the sender's don't run quite alike."""
+        while sink.start is start:
+            await asyncio.sleep(timing.RECOUNT_EVERY)
+            estimate = timing.StartEstimate(start.at)
+            if not await self.read_counter(sink, start, estimate, time.monotonic() + timing.RECOUNT_SECONDS):
+                return
+            if not estimate.known(few=True):
+                continue
+            if drifted := start.recount(estimate.began):
+                log.info("%s: the speakers have drifted %.0f ms %s; making that up", sink.id, abs(drifted) * 1000,
+                         "behind" if drifted > 0 else "ahead")
+                self.move(sink, -drifted)
+
+    async def quiet(self, sink: LiveSink, on: bool, why: str = "as asked") -> None:
+        """Turns the sink's room down to almost nothing, or back to where it was: so that the other
+        speakers can be heard alone, when measuring. The sender's volume slider stays where it is."""
+        zone = next((zone for zone in self.zones.values() if sink.id in zone.key), None)
+        if zone is None:
+            return
+        if on:
+            if sink.quieted is None:
+                sink.quieted = sink.speaker_volume if sink.speaker_volume is not None else sink.volume
+            if sink.quieted is None:
+                log.warning("%s: not turning the room down: its volume isn't known yet", sink.id)
+                return
+            volume = QUIET_VOLUME
+        else:
+            if sink.quieted is None:
+                return
+            volume, sink.quieted = sink.quieted, None
+        log.info("%s: turning the room %s, %s", sink.id, "down" if on else f"back to {volume}", why)
+        sink.volume, sink.volume_set_at = volume, time.monotonic()   # as if the sender had: it isn't told
+        try:
+            await asyncio.to_thread(zone.renderer.set_room_volume, sink.room_udn, volume)
+        except Exception as error:
+            log.error("couldn't set the volume: %s", error)
+
+    async def hold(self, sink: LiveSink) -> None:
+        """--hold-quiet: turns the rooms of the zone that plays the sink's stream down while their
+        start is measured and made up, so that it is never heard out of step."""
+        # A new zone is only listed once its speakers were told to play, and they may ask for the
+        # stream before that (start_zone turned those rooms down already); a restart has it listed.
+        zone = None
+        for _ in range(40):
+            zone = next((zone for zone in self.zones.values() if zone.leader == sink.id), None)
+            if zone is not None:
+                break
+            await asyncio.sleep(0.05)
+        for ident in sorted(zone.key if zone else (sink.id,)):
+            room = self.sinks.get(ident)
+            if room is not None and not room.holding:
+                room.holding = True
+                await self.quiet(room, True, "until it plays in step")
+
+    async def release(self, sink: LiveSink, start: timing.Start | None, after: float) -> None:
+        """--hold-quiet: turns the held rooms of the sink's zone back up `after` seconds from now,
+        unless the speakers have been started afresh meanwhile (that start releases them then)."""
+        await asyncio.sleep(after)
+        if start is not None and sink.start is not None and sink.start is not start:
+            return
+        zone = next((zone for zone in self.zones.values() if zone.leader == sink.id), None)
+        for ident in sorted(zone.key if zone else (sink.id,)):
+            room = self.sinks.get(ident)
+            if room is not None and room.holding:
+                room.holding = False
+                await self.quiet(room, False, "now that it plays in step")
+
+    def zone_key(self, sink: LiveSink) -> frozenset[str]:
+        """The rooms of the zone that plays the sink's stream: speakers start faster alone than
+        when several rooms play together."""
+        zone = next((zone for zone in self.zones.values() if zone.leader == sink.id), None)
+        return zone.key if zone else frozenset((sink.id,))
+
+    def move(self, sink: LiveSink, later: float) -> None:
+        """Makes the sink's speakers play `later` seconds later, or earlier if negative: puts
+        silence into the stream, or leaves that much of what comes next out."""
+        amount = int(abs(later) * streaming.RATE) * streaming.FRAME_BYTES
+        if later > 0:
+            self.feed(sink, bytes(amount))
+            if sink.start:
+                sink.start.adjusted -= amount
+        else:
+            sink.leave_out += amount
+
+    def keep_in_step(self, zone: Zone, leader: LiveSink, now: float) -> None:
+        """Keeps the zone's speakers where their start was made up, and starts them afresh when
+        their stream has run off the sender's timing: the sender skipped or sought, and the audio
+        of the new place poured in on top of what the speakers still had to play, or a gap in the
+        audio was bridged with silence."""
+        start = leader.start
+        if start is None or zone.restart or not leader.listeners or not leader.pace.steady(now):
+            return
+        off = start.off(leader.fed, now)
+        if not leader.leave_out and (moved := start.keep(off, now)):
+            log.info("%s: the stream has moved %.0f ms %s the sender's timing; making that up", leader.id, abs(moved) * 1000,
+                     "behind" if moved > 0 else "ahead of")
+            self.move(leader, -moved)
+        if start.out_of_step(off, now):
+            log.info("%s: the stream is %.2f s %s the sender's timing; starting the speakers afresh", leader.id, abs(off),
+                     "behind" if off > 0 else "ahead of")
+            zone.restart, leader.start = True, None
 
     def describe_listeners(self, sink: LiveSink, now: float) -> str:
         """How the speakers' connections for the sink's stream are doing, for the log."""
@@ -289,7 +555,9 @@ class Bridge:
     # ------------------------------------------------------------ rooms come and go
 
     def add_sink(self, room: Room) -> None:
-        sink = LiveSink(self.store.identity(room.udn, room.name), room, self.settings.run_dir, self.format)
+        # In step, a speaker may be started with up to `lead` seconds of what came before.
+        sink = LiveSink(self.store.identity(room.udn, room.name), room, self.settings.run_dir, self.format,
+                        max(streaming.HEAD_START, self.settings.lead + 1.0))
         loop = asyncio.get_running_loop()
         for path, handler in ((sink.fifo, self.on_audio), (sink.metadata_fifo, self.on_metadata)):
             fd = self.open_fifo(path)
@@ -297,7 +565,8 @@ class Bridge:
             loop.add_reader(fd, handler, fd, sink)
         sink.tasks = [asyncio.ensure_future(self.run_encoder(sink)), asyncio.ensure_future(self.run_shairport(sink))]
         if self.settings.archive:
-            sink.recorder = archive.Recorder(self.settings.archive, archive.FileWriter, self.archiving)
+            sink.recorder = archive.Recorder(self.settings.archive, archive.FileWriter, self.archiving,
+                                             lead=self.settings.lead - (PIPE_AHEAD - archive.AUDIO_LEAD))
         self.sinks[sink.id] = sink
         log.info("%s: AirPlay speaker %r added (port %d)", sink.id, room.name, sink.port)
 
@@ -323,7 +592,7 @@ class Bridge:
         while True:
             with open(sink.conf, "w") as file:
                 file.write(shairport.configuration(sink.room_name, sink.port, sink.offset, sink.id, sink.fifo,
-                                                   sink.metadata_fifo, self.settings.hook_dir))
+                                                   sink.metadata_fifo, self.settings.hook_dir, self.settings.lead))
             started = time.monotonic()
             sink.process = await asyncio.create_subprocess_exec(
                 self.settings.shairport, "-c", sink.conf, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
@@ -445,8 +714,23 @@ class Bridge:
                     log.warning("couldn't wake %s: %s", sink.room_name, error)
         url = f"http://{self.own_ip}:{self.settings.port}{self.sinks[leader].path}"
         for sink in sinks:
+            known = sink.volume
+            if known is None and self.settings.hold_quiet and self.settings.in_step:
+                try:   # not set by its sender yet: hold it down from what the room has
+                    known = renderer.room_volume(sink.room_udn)
+                except Exception as error:
+                    log.debug("%s: couldn't read the room's volume: %s", sink.id, error)
+                if known is not None:
+                    sink.volume = known
             if sink.volume is not None:
-                renderer.set_room_volume(sink.room_udn, sink.volume)
+                volume = sink.volume
+                if self.settings.hold_quiet and self.settings.in_step:
+                    # held down from the first note until the start is made up, see release
+                    if not sink.holding:   # held already: sink.quieted keeps its real volume
+                        sink.holding, sink.quieted = True, sink.volume
+                        log.info("%s: turning the room down, until it plays in step", sink.id)
+                    sink.volume, sink.volume_set_at, volume = QUIET_VOLUME, time.monotonic(), QUIET_VOLUME
+                renderer.set_room_volume(sink.room_udn, volume)
         # A zone that just gained or lost a room may still be playing the stream: leave it be then.
         if force or renderer.current_uri() != url or renderer.state() not in PLAYING_STATES:
             renderer.play_stream(url, self.settings.title, self.format.protocol_info)
@@ -458,6 +742,17 @@ class Bridge:
         if zone.renderer.current_uri() == zone.url:
             zone.renderer.stop()
         log.info("stopped %s", " + ".join(self.sinks[ident].room_name for ident in sorted(zone.key)))
+        # Rooms still held down by --hold-quiet get their volume back, now that they are silent.
+        for ident in sorted(zone.key):
+            room = self.sinks.get(ident)
+            if room is not None and room.holding and room.quieted is not None:
+                volume, room.quieted, room.holding = room.quieted, None, False
+                room.volume, room.volume_set_at = volume, time.monotonic()
+                try:
+                    zone.renderer.set_room_volume(room.room_udn, volume)
+                    log.info("%s: turning the room back to %d, as it stopped while held down", room.id, volume)
+                except Exception as error:
+                    log.error("couldn't set the volume: %s", error)
 
     def read_speakers(self, zone: Zone) -> tuple[str, dict[str, int | None], str]:
         """The zone's transport state, its rooms' volumes and what it plays, as the speakers report them."""
@@ -493,7 +788,18 @@ class Bridge:
                     log.warning("restarting playback on %s", "+".join(sorted(key)))
                     forced.add(key)
                 # A planned zone that keeps this one's stream and some of its rooms takes over: no stop.
-                elif not any(leader == zone.leader and key & other for other, leader in plan.items()):
+                # In step, it is started afresh all the same: the rooms it gained play what the zone
+                # plays as Raumfeld has it, a start nobody measured, and the measurement going on is
+                # for a zone that is gone. A fresh start is measured and made up (and held down).
+                elif any(leader == zone.leader and key & other for other, leader in plan.items()):
+                    if self.settings.in_step:
+                        for other, leader in plan.items():
+                            if leader == zone.leader and key & other and other != key:
+                                log.info("%s: %s join the zone; starting it afresh, in step", zone.leader,
+                                         " + ".join(self.sinks[i].room_name for i in sorted(other - key)))
+                                forced.add(other)
+                                self.sinks[zone.leader].start = None
+                else:
                     try:
                         await asyncio.to_thread(self.stop_zone, zone)
                     except OSError as error:
@@ -538,6 +844,10 @@ class Bridge:
             log.debug("%s: not applying the sender's volume (AirPlay %.1f)", sink.id, airplay)
             return
         log.debug("%s: volume %s (AirPlay %.1f)", sink.id, volume, airplay)
+        if sink.holding and sink.quieted is not None:
+            sink.quieted = volume   # applied when the room is turned back up
+            sink.volume = QUIET_VOLUME
+            return
         zone = next((zone for zone in self.zones.values() if sink.id in zone.key), None)
         if zone:
             try:
@@ -662,6 +972,8 @@ class Bridge:
                 log.debug("%s: audio in %d bytes/s (expected %d), peak %d of 32767, listeners %d, backlog %d bytes",
                           sink.id, sink.stats["bytes"] / (now - self.stats_since), streaming.PCM_BYTES_PER_SECOND,
                           sink.stats["peak"], len(sink.listeners), max((l.queued for l in sink.listeners), default=0))
+            if sink.start and sink.listeners:
+                log.debug("%s: in step: the stream is %+.3f s off the sender's timing", sink.id, sink.start.off(sink.fed, now))
             sink.stats = {"bytes": 0, "peak": 0}
         self.stats_since = now
 
@@ -685,6 +997,8 @@ class Bridge:
             for zone in self.zones.values():
                 leader = self.sinks[zone.leader]
                 idle = now - leader.last_audio
+                if self.settings.in_step:
+                    self.keep_in_step(zone, leader, now)
                 if idle > 0.15 and leader.listeners:
                     self.feed(leader, gap_filler)   # keeps the speakers' stream alive until the audio arrives
                 elif idle < 0.15 and not leader.listeners and now - zone.last_listener > 15:
