@@ -71,6 +71,7 @@ OPTIONS="--max-volume 70 --format flac"
 | `--in-step` | off | Play in step with other AirPlay 2 speakers; see [In step](#in-step) |
 | `--startup SECONDS` | 0.6 | With `--in-step`: how long the speakers take to start playing a stream |
 | `--sound-delay SECONDS` | 0 | With `--in-step`: what is left over, measured with a microphone |
+| `--hold-quiet` | off | With `--in-step`: keep the rooms turned down after a start until it is made up |
 | `--host ADDRESS` | found over SSDP | The Raumfeld host's IP address |
 | `--grace SECONDS` | 60 | How long a room may be missing before its AirPlay speaker is removed |
 | `--archive DIRECTORY` | off | Archive every track heard whole; see [Archive](#archive) |

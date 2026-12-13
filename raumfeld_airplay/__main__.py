@@ -56,12 +56,16 @@ def parse(arguments: list[str] | None = None) -> tuple[Settings, bool]:
         help="how long the speakers take from being handed a stream to playing it")
     add("--sound-delay", type=float, default=defaults.sound_delay, metavar="SECONDS",
         help="how long after their position counter starts the speakers sound, compared with other speakers")
+    add("--hold-quiet", action="store_true",
+        help="with --in-step: keep the rooms turned down after the speakers start until their start is made up")
     add("--archive", default=defaults.archive, metavar="DIRECTORY",
         help="archive every track heard whole as DIRECTORY/artist/album/NN title.flac, skipping those there already")
     parser.add_argument("--version", action="version", version=__version__)
     add("--verbose", action="store_true",
         help="also log routine events: sender reports, volume steps, listeners, audio statistics")
     values = vars(parser.parse_args(arguments))
+    if values["hold_quiet"] and not values["in_step"]:
+        parser.error("--hold-quiet needs --in-step")
     if values["in_step"] and not streaming.FORMATS[values["format"]].has_header:
         parser.error("--in-step needs --format flac: only there can a speaker be started at any frame")
     if values["in_step"] and values["lead"] - values["startup"] < MIN_HANDED:
