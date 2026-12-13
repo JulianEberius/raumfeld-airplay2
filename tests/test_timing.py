@@ -96,3 +96,85 @@ class Options(unittest.TestCase):
         for arguments in (["--format", "mp3", "--in-step", "--lead", "2.5"], ["--format", "flac", "--in-step"]):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 parse(arguments)
+
+
+class MeasuringTheStart(unittest.TestCase):
+    """Speakers began to play 0.6 s after they were handed the stream; their counter is read about
+    every 60 ms, and an answer takes 20 to 60 ms."""
+
+    BEGAN = T + 0.6
+
+    def estimate(self, began: float = BEGAN, readings: int = 120) -> timing.StartEstimate:
+        estimate = timing.StartEstimate(T)
+        at = T
+        for index in range(readings):
+            at += 0.06 + 0.04 * (index % 3)
+            before, after = at, at + 0.02 + 0.02 * (index % 3)
+            middle = (before + after) / 2
+            estimate.reading(int(middle - began) if middle > began else 0, before, after)
+            at = after
+        return estimate
+
+    def test_the_counter_pins_down_when_they_began(self) -> None:
+        estimate = self.estimate()
+        self.assertTrue(estimate.known())
+        self.assertAlmostEqual(estimate.began, self.BEGAN, delta=0.04)
+        self.assertLess(estimate.within, 0.04)
+
+    def test_not_known_from_a_few_readings(self) -> None:
+        self.assertFalse(self.estimate(readings=10).known())
+
+    def test_what_played_before_and_slow_answers_are_left_out(self) -> None:
+        estimate = timing.StartEstimate(T)
+        estimate.reading(57, T + 0.1, T + 0.15)    # the count of the stream that played before
+        estimate.reading(3, T + 3.5, T + 4.0)      # an answer that took half a second
+        estimate.reading(0, T + 0.3, T + 0.33)     # not playing yet
+        self.assertEqual(estimate.readings, 0)
+
+    def test_enough_once_there_are_readings_and_time_has_passed(self) -> None:
+        estimate = self.estimate()
+        self.assertFalse(estimate.enough(T + 3))
+        self.assertTrue(estimate.enough(T + 7))
+        self.assertTrue(timing.StartEstimate(T).enough(T + 16), "slow speakers: give up after a while")
+
+    def test_how_late(self) -> None:
+        # Handed 2 s of audio due 0.5 s later (lead 2.5): began 0.6 s after, so 0.1 s late.
+        start = timing.Start(at=T, position=0, handed=2.0)
+        self.assertAlmostEqual(timing.lateness(T + 0.6, start, lead=2.5, sound_delay=0.0, off=0.0), 0.1)
+        self.assertAlmostEqual(timing.lateness(T + 0.6, start, lead=2.5, sound_delay=-0.1, off=0.0), 0.0)
+        self.assertAlmostEqual(timing.lateness(T + 0.4, start, lead=2.5, sound_delay=0.0, off=0.05), -0.05,
+                               msg="the stream ran ahead meanwhile: they are behind by that much as well")
+
+
+class KeepingItThere(unittest.TestCase):
+    def settled(self) -> timing.Start:
+        start = timing.Start(at=T, position=0, handed=2.0)
+        start.settled = 0.02
+        return start
+
+    def test_left_alone_while_it_wobbles(self) -> None:
+        start = self.settled()
+        for second in range(30):
+            self.assertEqual(start.keep(0.02 + (0.03 if second % 2 else -0.03), T + 10 + second), 0.0)
+
+    def test_made_up_once_it_has_moved_for_sure(self) -> None:
+        start = self.settled()
+        moved = [start.keep(0.06, T + 10 + second) for second in range(10)]
+        self.assertEqual(moved[:9], [0.0] * 9, "ten looks first")
+        self.assertAlmostEqual(moved[9], 0.04)
+        self.assertAlmostEqual(start.settled or 0.0, 0.06)
+        self.assertEqual(start.keep(0.06, T + 21), 0.0, "where it is now counts as in step")
+
+    def test_once_a_second_and_only_once_measured(self) -> None:
+        start = self.settled()
+        start.keep(0.5, T + 10)
+        start.keep(0.5, T + 10.5)
+        self.assertEqual(len(start.moves), 1)
+        self.assertEqual(timing.Start(at=T, position=0, handed=2.0).keep(0.5, T + 10), 0.0)
+
+    def test_what_was_made_up_on_purpose_doesnt_count_as_a_move(self) -> None:
+        start = timing.Start(at=T, position=0, handed=2.0)
+        fed = 10 * PCM_BYTES_PER_SECOND - 4410 * 4   # 0.1 s left out ...
+        start.adjusted = 4410 * 4                    # ... on purpose
+        self.assertAlmostEqual(start.off(fed, T + 10), 0.0)
+        self.assertFalse(start.out_of_step(0.2, T + 10))

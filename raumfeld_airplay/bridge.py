@@ -14,6 +14,7 @@ import asyncio
 import logging
 import os
 import socket
+import statistics
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -56,6 +57,7 @@ class Settings:
     lead: float = PIPE_AHEAD        # seconds before it is due that shairport-sync hands audio over
     in_step: bool = False           # start the speakers at the audio due when they play, see timing
     startup: float = 0.6            # how long the speakers take from being handed a stream to playing it
+    sound_delay: float = 0.0        # how long after their position counter starts the speakers sound
     archive: str = ""               # where complete tracks are archived as files; none if empty
 
 
@@ -85,6 +87,7 @@ class LiveSink(Sink):
         self.block_size = 0         # samples per frame of the encoder's FLAC stream, once its header is known
         self.last_frame: int | None = None   # number of the last frame the encoder handed over
         self.start: timing.Start | None = None   # the last start of the speakers in step
+        self.leave_out = 0          # PCM bytes of what comes next still to be left out of the stream
         self.listener_ended: tuple[float, str, int, str] | None = None   # when, who, bytes sent, how
         self.renamed = False        # its shairport-sync was stopped to take the room's new name
         self.flushed = True         # the encoder holds no leftover audio from before a pause
@@ -173,6 +176,12 @@ class Bridge:
     def feed(self, sink: LiveSink, pcm: bytes) -> None:
         """PCM on its way to the sink's listeners, through its encoder."""
         if sink.encoder and sink.encoder.returncode is None and sink.encoder.stdin:
+            if sink.leave_out:
+                cut = min(sink.leave_out, len(pcm)) & -streaming.FRAME_BYTES
+                sink.leave_out -= cut
+                if sink.start:
+                    sink.start.adjusted += cut
+                pcm = pcm[cut:]
             sink.encoder.stdin.write(pcm)
             sink.fed += len(pcm)
 
@@ -203,7 +212,7 @@ class Bridge:
             assert sink.encoder.stdout
             sink.stream_header, beginning = b"", b""
             sink.recent.clear()   # begins with another header
-            sink.fed, sink.block_size, sink.last_frame, sink.start = 0, 0, None, None
+            sink.fed, sink.block_size, sink.last_frame, sink.start, sink.leave_out = 0, 0, None, None, 0
             # Large reads, so that what is passed on begins where the encoder began a frame.
             while data := await sink.encoder.stdout.read(65536):
                 if self.format.has_header and not sink.stream_header:
@@ -307,19 +316,76 @@ class Bridge:
         newest = sink.fed // streaming.FRAME_BYTES
         chunks, begins = sink.recent.starting_at(timing.start_sample(newest, self.settings.lead, self.settings.startup))
         handed = 0.0 if begins is None else (newest - begins) / streaming.RATE
-        sink.start = timing.Start(now, sink.fed, handed)
+        sink.start, sink.leave_out = timing.Start(now, sink.fed, handed), 0
         log.debug("%s: starting %s in step after waiting %.2f s for the audio to flow evenly, with the last %.2f s",
                   sink.id, peer, now - began, handed)
+        asyncio.ensure_future(self.measure_start(sink, sink.start))
         return chunks
 
+    async def measure_start(self, sink: LiveSink, start: timing.Start) -> None:
+        """Finds out when the speakers really began to play after `start`, from their position
+        counter, and leaves out or puts in that much audio, so that they are in step whatever
+        time they took. Then keeps the stream where it was, see keep_in_step."""
+        estimate = timing.StartEstimate(start.at)
+        looks: list[tuple[float, float]] = []   # (when, how far the stream was off)
+        while not estimate.enough(time.monotonic()):
+            await asyncio.sleep(0.06)
+            if sink.start is not start:
+                return   # started afresh meanwhile: that start is measured instead
+            now = time.monotonic()
+            looks.append((now, start.off(sink.fed, now)))
+            zone = next((zone for zone in self.zones.values() if zone.leader == sink.id), None)
+            if zone is None:
+                continue
+            before = time.monotonic()
+            try:
+                seconds = await asyncio.to_thread(zone.renderer.position)
+            except Exception as error:
+                log.debug("%s: couldn't read the speakers' position: %s", sink.id, error)
+                continue
+            estimate.reading(seconds, before, time.monotonic())
+        if sink.start is not start:
+            return
+        if not estimate.known():
+            log.info("%s: couldn't tell when the speakers began to play (%d readings); leaving the stream as it is",
+                     sink.id, estimate.readings)
+            return
+        off = statistics.median(off for at, off in looks if at >= looks[-1][0] - 2.5)   # it wobbles from moment to moment
+        late = timing.lateness(estimate.began, start, self.settings.lead, self.settings.sound_delay, off)
+        if abs(late) > timing.TOO_FAR:
+            log.warning("%s: the speakers began %.2f s after they were handed the stream, %.2f s %s; too far to make up",
+                        sink.id, estimate.began - start.at, abs(late), "late" if late > 0 else "early")
+            return
+        start.settled = off
+        log.info("%s: the speakers began %.2f s after they were handed the stream (give or take %.0f ms): %.0f ms %s",
+                 sink.id, estimate.began - start.at, estimate.within * 1000, abs(late) * 1000,
+                 "late, leaving that much out" if late > 0 else "early, holding the stream back")
+        self.move(sink, -late)
+
+    def move(self, sink: LiveSink, later: float) -> None:
+        """Makes the sink's speakers play `later` seconds later, or earlier if negative: puts
+        silence into the stream, or leaves that much of what comes next out."""
+        amount = int(abs(later) * streaming.RATE) * streaming.FRAME_BYTES
+        if later > 0:
+            self.feed(sink, bytes(amount))
+            if sink.start:
+                sink.start.adjusted -= amount
+        else:
+            sink.leave_out += amount
+
     def keep_in_step(self, zone: Zone, leader: LiveSink, now: float) -> None:
-        """Starts the zone's speakers afresh when their stream has run off the sender's timing: the
-        sender skipped or sought, and the audio of the new place poured in on top of what the
-        speakers still had to play, or a gap in the audio was bridged with silence."""
+        """Keeps the zone's speakers where their start was made up, and starts them afresh when
+        their stream has run off the sender's timing: the sender skipped or sought, and the audio
+        of the new place poured in on top of what the speakers still had to play, or a gap in the
+        audio was bridged with silence."""
         start = leader.start
         if start is None or zone.restart or not leader.listeners or not leader.pace.steady(now):
             return
         off = start.off(leader.fed, now)
+        if not leader.leave_out and (moved := start.keep(off, now)):
+            log.info("%s: the stream has moved %.0f ms %s the sender's timing; making that up", leader.id, abs(moved) * 1000,
+                     "behind" if moved > 0 else "ahead of")
+            self.move(leader, -moved)
         if start.out_of_step(off, now):
             log.info("%s: the stream is %.2f s %s the sender's timing; starting the speakers afresh", leader.id, abs(off),
                      "behind" if off > 0 else "ahead of")

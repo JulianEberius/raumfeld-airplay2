@@ -70,6 +70,7 @@ OPTIONS="--max-volume 70 --format flac"
 | `--lead SECONDS` | 1 | How long before it is due the bridge gets the audio from shairport-sync |
 | `--in-step` | off | Play in step with other AirPlay 2 speakers; see [In step](#in-step) |
 | `--startup SECONDS` | 0.6 | With `--in-step`: how long the speakers take to start playing a stream |
+| `--sound-delay SECONDS` | 0 | With `--in-step`: what is left over, measured with a microphone |
 | `--host ADDRESS` | found over SSDP | The Raumfeld host's IP address |
 | `--grace SECONDS` | 60 | How long a room may be missing before its AirPlay speaker is removed |
 | `--archive DIRECTORY` | off | Archive every track heard whole; see [Archive](#archive) |
@@ -92,9 +93,16 @@ speakers know nothing of that time. They play what they are sent as soon as they
 a second to a second later than the others; after a skip in the track, later still.
 
 With `--in-step` a speaker is sent the stream from the audio that will be due when it has started
-up, `--startup` seconds after it asks for the stream. When the stream runs off the sender's timing,
-as after a skip, the speakers are started afresh: there is a gap of about a second, then they are
-in step again.
+up, `--startup` seconds after it asks for the stream. Speakers don't take the same time every time,
+so for the next six seconds the bridge reads their position counter, which tells when they began to
+play, and leaves out or puts in what they were late or early by; a short jolt may be heard. From
+then on it keeps the stream where it was. When the stream runs off the sender's timing, as after a
+skip, the speakers are started afresh: there is a gap of about a second, then they are in step
+again.
+
+What the counter can't tell is how long after it starts the speakers sound, compared with the other
+speakers. That is `--sound-delay`: larger makes the Raumfeld speakers play earlier. It depends on the
+speakers on both sides, and is measured once with a microphone; see [Measuring](#measuring).
 
 ```
 OPTIONS="--format flac --in-step --lead 2.5"

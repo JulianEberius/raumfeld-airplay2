@@ -55,6 +55,8 @@ def parse(arguments: list[str] | None = None) -> tuple[Settings, bool]:
         help="start the speakers at the audio due when they play, in step with other AirPlay 2 speakers")
     add("--startup", type=float, default=defaults.startup, metavar="SECONDS",
         help="how long the speakers take from being handed a stream to playing it")
+    add("--sound-delay", type=float, default=defaults.sound_delay, metavar="SECONDS",
+        help="how long after their position counter starts the speakers sound, compared with other speakers")
     add("--archive", default=defaults.archive, metavar="DIRECTORY",
         help="archive every track heard whole as DIRECTORY/artist/album/NN title.flac, skipping those there already")
     parser.add_argument("--version", action="version", version=__version__)

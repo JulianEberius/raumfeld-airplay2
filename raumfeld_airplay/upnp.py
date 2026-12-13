@@ -118,6 +118,13 @@ class Renderer:
     def state(self) -> str:
         return self.call(AV_TRANSPORT, "GetTransportInfo", InstanceID=0).get("CurrentTransportState", "")
 
+    def position(self) -> int | None:
+        """How long the current stream has been playing, in whole seconds, as the speakers count."""
+        parts = self.call(AV_TRANSPORT, "GetPositionInfo", InstanceID=0).get("RelTime", "").split(":")
+        if len(parts) != 3 or not all(part.split(".")[0].isdigit() for part in parts):
+            return None
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2].split(".")[0])
+
     def current_uri(self) -> str:
         return self.call(AV_TRANSPORT, "GetMediaInfo", InstanceID=0).get("CurrentURI", "")
 

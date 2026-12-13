@@ -7,14 +7,20 @@ speakers know nothing of that: they play what they are sent as soon as they can,
 at their own pace. So a speaker is sent the audio that will be due when it has started up, and
 nothing before it.
 
+Speakers don't take the same time to start every time: 0.45 to 0.71 s on one system. So after a
+start the bridge reads their position counter, which tells when they began to play, and leaves out
+or puts in that much audio. Afterwards it keeps the stream where it was.
+
 Everything here works on plain numbers; times are monotonic seconds handed in by the caller, so
 the rules can be tested without a speaker or a clock.
 """
 
 from __future__ import annotations
 
+import math
+import statistics
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .streaming import PCM_BYTES_PER_SECOND, RATE
 
@@ -25,6 +31,13 @@ POURING_RATE = 1.5      # audio arriving this many times faster than it plays is
 SETTLE_LIMIT = 4.0      # how long a speaker that connects is kept waiting for the audio to flow evenly
 OUT_OF_STEP = 0.3       # seconds the stream may run off the sender's timing before the speakers are started afresh
 OUT_OF_STEP_AFTER = 3.0  # ... not checked this soon after a start
+MEASURE_SECONDS = 6.0   # how long the speakers' position counter is read after a start, at least
+MEASURE_LIMIT = 15.0    # ... and at most, when they are slow to start
+MEASURE_READINGS = 25   # readings that count, before the start is taken as known
+SLOW_ANSWER = 0.3       # a reading that took longer than this says too little
+TOO_FAR = 1.0           # a start found further off than this is left alone: something else is wrong
+KEEP_LOOKS = 10         # once a second: how far the stream has moved, judged by the middle of these
+KEEP_TOLERANCE = 0.03   # seconds it may move before it is put back
 
 
 class Pace:
@@ -71,13 +84,78 @@ class Start:
     at: float          # when the speakers were handed the stream
     position: int      # PCM bytes fed to the encoder by then
     handed: float      # seconds of audio handed over at once
+    adjusted: int = 0  # PCM bytes left out of the stream (+) or put into it (-) since, on purpose
+    settled: float | None = None   # how far the stream was off once the start was measured and made up
+    moves: deque[float] = field(default_factory=lambda: deque(maxlen=KEEP_LOOKS))
+    looked_at: float = 0.0
 
     def off(self, fed: int, now: float) -> float:
         """How far the stream has run off the sender's timing since: positive when more audio
         came than time passed, as after a skip, which the speakers still have to play through, so
-        that they are behind; negative when less came and a gap was bridged with silence."""
-        return (fed - self.position) / PCM_BYTES_PER_SECOND - (now - self.at)
+        that they are behind; negative when less came and a gap was bridged with silence. What
+        was left out or put in on purpose doesn't count."""
+        return (fed + self.adjusted - self.position) / PCM_BYTES_PER_SECOND - (now - self.at)
 
     def out_of_step(self, off: float, now: float) -> bool:
         """Whether the speakers should be started afresh: only then are they in step again."""
-        return now - self.at > OUT_OF_STEP_AFTER and abs(off) > OUT_OF_STEP
+        return now - self.at > OUT_OF_STEP_AFTER and abs(off - (self.settled or 0.0)) > OUT_OF_STEP
+
+    def keep(self, off: float, now: float) -> float:
+        """Once the start is made up: how far the stream has moved since, in seconds, to be made
+        up as well; 0 while it hasn't for sure. Audio that arrives a little late, or a sender's
+        clock that runs a little differently, moves it by hundredths of a second; how far it is
+        off wobbles by as much from moment to moment, so it is judged by the middle of ten looks."""
+        if self.settled is None or now - self.looked_at < 1.0:
+            return 0.0
+        self.looked_at = now
+        self.moves.append(off - self.settled)
+        moved = statistics.median(self.moves)
+        if len(self.moves) < KEEP_LOOKS or abs(moved) <= KEEP_TOLERANCE:
+            return 0.0
+        self.settled += moved
+        self.moves.clear()
+        return moved
+
+
+class StartEstimate:
+    """When the speakers began to play a stream, from readings of their position counter.
+
+    The counter shows whole seconds. A reading of n, taken between `before` and `after`, says it
+    stood at zero between before - n - 1 and after - n; each reading narrows that down, and those
+    taken just after it turns over pin it down."""
+
+    def __init__(self, handed_at: float) -> None:
+        self.handed_at = handed_at
+        self.earliest, self.latest, self.readings = handed_at, math.inf, 0
+
+    def reading(self, seconds: int | None, before: float, after: float) -> None:
+        if not seconds or after - before > SLOW_ANSWER or after - seconds < self.handed_at:
+            return   # not playing yet, a slow answer, or still the count of what played before
+        self.earliest = max(self.earliest, before - seconds - 1)
+        self.latest = min(self.latest, after - seconds)
+        self.readings += 1
+
+    def enough(self, now: float) -> bool:
+        elapsed = now - self.handed_at
+        return elapsed > MEASURE_LIMIT or (elapsed > MEASURE_SECONDS and self.readings >= MEASURE_READINGS)
+
+    def known(self) -> bool:
+        return self.readings >= MEASURE_READINGS and self.latest >= self.earliest - 0.1
+
+    @property
+    def began(self) -> float:
+        return (self.earliest + self.latest) / 2
+
+    @property
+    def within(self) -> float:
+        """How far `began` may be off."""
+        return max(self.latest - self.earliest, 0.0) / 2
+
+
+def lateness(began: float, start: Start, lead: float, sound_delay: float, off: float) -> float:
+    """How late speakers that began to play at `began` are, in seconds; negative when early.
+
+    The first audio they were handed was due `lead` - `handed` seconds after it was handed over,
+    and they sound `sound_delay` after their counter starts. `off` is how far the stream has run
+    off the sender's timing since, which they are behind by as well."""
+    return began + sound_delay - (start.at + lead - start.handed) + off

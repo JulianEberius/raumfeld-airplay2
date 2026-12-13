@@ -162,6 +162,19 @@ class UPnP(unittest.TestCase):
         self.assertEqual(headers["SOAPACTION"], '"urn:schemas-upnp-org:service:AVTransport:1#LeaveStandby"')
         self.assertIn(b"<InstanceID>0</InstanceID><Room>uuid:living</Room>", body)
 
+    def test_position(self) -> None:
+        def answer(rel_time: str) -> upnp.Renderer:
+            def post(url: str, body: bytes, headers: dict[str, str]) -> bytes:
+                return (b'<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>'
+                        b'<u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
+                        b'<Track>1</Track><RelTime>' + rel_time.encode() + b'</RelTime>'
+                        b'</u:GetPositionInfoResponse></s:Body></s:Envelope>')
+            return upnp.Renderer("http://192.168.0.65:50690/zone-1.xml", fetch=lambda url: DESCRIPTION, post=post)
+
+        self.assertEqual(answer("0:00:07").position(), 7)
+        self.assertEqual(answer("1:02:03.500").position(), 3723)
+        self.assertIsNone(answer("NOT_IMPLEMENTED").position())
+
     def test_stream_metadata_escapes(self) -> None:
         didl = upnp.stream_didl("http://pi:8090/stream/a.mp3?x=1&y=2", "Rock & Roll", streaming.MP3.protocol_info)
         self.assertIn("Rock &amp; Roll", didl)
