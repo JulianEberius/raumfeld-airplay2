@@ -33,6 +33,7 @@ LOCAL_ADDRESSES = ("127.0.0.1", "::1")
 SPEAKERS_SETTLE = 10.0   # how long speakers told to play may report being stopped before they start
 NO_CONTENT = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
 NOT_FOUND = b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+QUIET_VOLUME = 2   # how far /quiet turns a room down: hardly heard, but not off
 
 
 @dataclass(frozen=True)
@@ -79,7 +80,9 @@ class LiveSink(Sink):
         self.encoder: asyncio.subprocess.Process | None = None   # its ffmpeg
         self.tasks: list[asyncio.Task[None]] = []
         self.fds: list[int] = []
-        self.listeners: set[Listener] = set()
+        self.listeners: set[Listener] = set()   # the speakers fetching the stream
+        self.taps: set[Listener] = set()        # others listening in, as when measuring: they change nothing
+        self.quieted: int | None = None         # the room's volume before /quiet turned it down
         self.recent = streaming.RecentStream(history)   # the stream's last seconds, a head start for new listeners
         # For starting the speakers in step:
         self.pace = timing.Pace()
@@ -203,6 +206,10 @@ class Bridge:
                 for zone in self.zones.values():
                     if zone.leader == sink.id:
                         zone.restart = True
+        for tap in list(sink.taps):
+            if not tap.offer(data, sink.stream_header):
+                sink.taps.discard(tap)
+                tap.abandon()
 
     async def run_encoder(self, sink: LiveSink) -> None:
         """Keeps the sink's ffmpeg running and passes what it produces on to the listeners."""
@@ -243,7 +250,25 @@ class Bridge:
             stream_of = next((sink for sink in self.sinks.values() if sink.path == path), None)
             sink = self.sinks.get(query.get("sink", ""))
             if stream_of:
-                await self.serve_stream(stream_of, method, writer, peer, streaming.wants_titles(request))
+                await self.serve_stream(stream_of, method, writer, peer, streaming.wants_titles(request), "tap" in query)
+            elif path == "/nudge" and local and sink:       # for measuring: ?ms=N plays the sink's stream N ms later
+                try:
+                    later = float(query.get("ms", "")) / 1000
+                except ValueError:
+                    writer.write(NOT_FOUND)
+                else:
+                    log.info("%s: playing the stream %.0f ms %s, as asked", sink.id, abs(later) * 1000, "later" if later > 0 else "earlier")
+                    self.move(sink, later)
+                    writer.write(NO_CONTENT)
+            elif path == "/again" and local and sink:       # for measuring: starts the sink's speakers afresh
+                for zone in self.zones.values():
+                    if zone.leader == sink.id:
+                        log.info("%s: starting the speakers afresh, as asked", sink.id)
+                        zone.restart, sink.start = True, None
+                writer.write(NO_CONTENT)
+            elif path == "/quiet" and local and sink:       # for measuring: ?on=1 turns the room down, ?on=0 back
+                asyncio.ensure_future(self.quiet(sink, query.get("on") == "1"))
+                writer.write(NO_CONTENT)
             elif path == "/volume" and local and sink:      # from volume-hook
                 asyncio.ensure_future(self.sender_set_volume(sink, query.get("airplay", "")))
                 writer.write(NO_CONTENT)
@@ -265,23 +290,27 @@ class Bridge:
             writer.close()
 
     async def serve_stream(self, sink: LiveSink, method: str, writer: asyncio.StreamWriter, peer: str,
-                           titles: bool) -> None:
+                           titles: bool, tap: bool = False) -> None:
+        """Sends the sink's stream to speakers that fetch it, or to someone listening in (`tap`):
+        that one gets what comes next and changes nothing, so that the speakers carry on as before."""
         writer.write(streaming.stream_response(self.format, titles, self.settings.title))
         if method == "HEAD":
             return
         listener = Listener(peer, self.format, titles)
         log.debug("%s: listener connected: %s%s", sink.id, peer, ", wants track titles" if titles else "")
         playing = any(zone.leader == sink.id for zone in self.zones.values())
-        if not playing and not self.lock.locked() and sink.play_key_pressed(time.monotonic()):
+        if not tap and not playing and not self.lock.locked() and sink.play_key_pressed(time.monotonic()):
             log.info("%s: play pressed on the speakers; asking the sender to play", sink.id)
             asyncio.ensure_future(self.remote(sink, "Play"))
-        if self.settings.in_step:
+        if tap:
+            chunks: list[bytes] = []
+        elif self.settings.in_step:
             chunks = await self.start_in_step(sink, peer)
         else:
             chunks = sink.recent.since(time.monotonic())
         for chunk in chunks:
             listener.offer(chunk, sink.stream_header)
-        sink.listeners.add(listener)
+        (sink.taps if tap else sink.listeners).add(listener)
         how = "ended by the bridge"
         try:
             while (data := await listener.queue.get()) is not None:
@@ -295,11 +324,13 @@ class Bridge:
         except ConnectionError as error:
             how = f"closed by the speakers ({error.__class__.__name__})"
         finally:
-            sink.listener_ended = (time.monotonic(), peer, listener.sent, how)
-            sink.listeners.discard(listener)
-            for zone in self.zones.values():
-                if zone.leader == sink.id:
-                    zone.last_listener = time.monotonic()
+            sink.taps.discard(listener)
+            if not tap:
+                sink.listener_ended = (time.monotonic(), peer, listener.sent, how)
+                sink.listeners.discard(listener)
+                for zone in self.zones.values():
+                    if zone.leader == sink.id:
+                        zone.last_listener = time.monotonic()
             log.debug("%s: listener gone: %s after %d bytes", sink.id, peer, listener.sent)
 
     # ------------------------------------------------------------ in step with other AirPlay 2 speakers
@@ -361,6 +392,30 @@ class Bridge:
                  sink.id, estimate.began - start.at, estimate.within * 1000, abs(late) * 1000,
                  "late, leaving that much out" if late > 0 else "early, holding the stream back")
         self.move(sink, -late)
+
+    async def quiet(self, sink: LiveSink, on: bool) -> None:
+        """Turns the sink's room down to almost nothing, or back to where it was: so that the other
+        speakers can be heard alone, when measuring. The sender's volume slider stays where it is."""
+        zone = next((zone for zone in self.zones.values() if sink.id in zone.key), None)
+        if zone is None:
+            return
+        if on:
+            if sink.quieted is None:
+                sink.quieted = sink.speaker_volume if sink.speaker_volume is not None else sink.volume
+            if sink.quieted is None:
+                log.warning("%s: not turning the room down: its volume isn't known yet", sink.id)
+                return
+            volume = QUIET_VOLUME
+        else:
+            if sink.quieted is None:
+                return
+            volume, sink.quieted = sink.quieted, None
+        log.info("%s: turning the room %s, as asked", sink.id, "down" if on else f"back to {volume}")
+        sink.volume, sink.volume_set_at = volume, time.monotonic()   # as if the sender had: it isn't told
+        try:
+            await asyncio.to_thread(zone.renderer.set_room_volume, sink.room_udn, volume)
+        except Exception as error:
+            log.error("couldn't set the volume: %s", error)
 
     def move(self, sink: LiveSink, later: float) -> None:
         """Makes the sink's speakers play `later` seconds later, or earlier if negative: puts

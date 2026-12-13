@@ -113,6 +113,31 @@ than the start-up time: the speakers are started with the difference, `--lead` m
 seconds of audio, which is what tides them over a hiccup in the network. With a longer lead the
 bridge gets the audio that much earlier; the sender keeps it in step all the same.
 
+## Measuring
+
+`tools/measure_offset.py` measures with a microphone how far apart a Raumfeld room and the other
+AirPlay speakers play. Play something on both, put a laptop where its microphone hears both, and
+run on it:
+
+```bash
+python3 -m pip install numpy sounddevice    # and ffmpeg
+python3 tools/measure_offset.py wohnzimmer --bridge raspberrypi --ssh pi@raspberrypi --runs 4
+```
+
+The room is its id in `curl http://raspberrypi:8090/status`. It takes half a minute a run: first
+the room is turned down, so that the others are heard alone, then its stream is played 150 ms
+later, which tells the speakers apart. Afterwards both are as before; with `--runs` the speakers
+are started afresh between runs. The recording stays in memory. At the end it says by how much to
+raise or lower `--sound-delay`.
+
+It uses the bridge's stream (`/stream/<room>.flac?tap=1` listens in without the speakers noticing)
+and three handles that answer only on the bridge's own machine, hence `--ssh`: `/quiet?sink=<room>&on=1`
+or `0`, `/nudge?sink=<room>&ms=<N>`, which plays the stream N ms later (earlier if negative), and
+`/again?sink=<room>`, which starts the speakers afresh.
+
+On one system, a Teufel One M and a Samsung soundbar, four starts measured 0 to 16 ms apart with
+`--in-step --lead 2.5 --startup 0.5 --sound-delay -0.07`; without `--in-step` it was about 0.5 s.
+
 ## Archive
 
 With `--archive DIRECTORY` the bridge also keeps a private archive of what plays: every track
