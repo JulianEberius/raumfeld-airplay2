@@ -12,6 +12,8 @@ import os
 from . import __version__, streaming
 from .bridge import Bridge, Settings
 
+MIN_HANDED = 1.0   # seconds of audio, at least, that speakers started in step are handed at once
+
 
 def bundled(home: str, program: str, otherwise: str) -> str:
     """The copy of `program` that is installed with the bridge, if there is one."""
@@ -49,12 +51,21 @@ def parse(arguments: list[str] | None = None) -> tuple[Settings, bool]:
     add("--format", default=defaults.format, choices=sorted(streaming.FORMATS), help="what the speakers are sent")
     add("--lead", type=float, default=defaults.lead, metavar="SECONDS",
         help="how long before it is due shairport-sync hands audio over")
+    add("--in-step", action="store_true",
+        help="start the speakers at the audio due when they play, in step with other AirPlay 2 speakers")
+    add("--startup", type=float, default=defaults.startup, metavar="SECONDS",
+        help="how long the speakers take from being handed a stream to playing it")
     add("--archive", default=defaults.archive, metavar="DIRECTORY",
         help="archive every track heard whole as DIRECTORY/artist/album/NN title.flac, skipping those there already")
     parser.add_argument("--version", action="version", version=__version__)
     add("--verbose", action="store_true",
         help="also log routine events: sender reports, volume steps, listeners, audio statistics")
     values = vars(parser.parse_args(arguments))
+    if values["in_step"] and not streaming.FORMATS[values["format"]].has_header:
+        parser.error("--in-step needs --format flac: only there can a speaker be started at any frame")
+    if values["in_step"] and values["lead"] - values["startup"] < MIN_HANDED:
+        parser.error(f"--in-step needs a --lead at least {MIN_HANDED:g} s longer than --startup, "
+                     "so that the speakers are started with that much audio: less runs out in a network hiccup")
     verbose = bool(values.pop("verbose"))
     names = {field.name for field in dataclasses.fields(Settings)}
     return Settings(**{name: value for name, value in values.items() if name in names}), verbose

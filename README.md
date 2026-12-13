@@ -68,6 +68,8 @@ OPTIONS="--max-volume 70 --format flac"
 | `--max-volume N` | 50 | Raumfeld volume (0 to 100) at full AirPlay volume |
 | `--format flac\|mp3` | flac, as installed | What the speakers are sent |
 | `--lead SECONDS` | 1 | How long before it is due the bridge gets the audio from shairport-sync |
+| `--in-step` | off | Play in step with other AirPlay 2 speakers; see [In step](#in-step) |
+| `--startup SECONDS` | 0.6 | With `--in-step`: how long the speakers take to start playing a stream |
 | `--host ADDRESS` | found over SSDP | The Raumfeld host's IP address |
 | `--grace SECONDS` | 60 | How long a room may be missing before its AirPlay speaker is removed |
 | `--archive DIRECTORY` | off | Archive every track heard whole; see [Archive](#archive) |
@@ -79,6 +81,29 @@ change:
 ```bash
 sudo systemctl restart raumfeld-airplay
 ```
+
+## In step
+
+Rooms selected together play in sync among themselves: Raumfeld sees to that. Selected together
+with other AirPlay 2 speakers, such as a HomePod or a soundbar, they don't: an AirPlay sender has
+every speaker play at the same moment by telling each one when its audio is due, and the Raumfeld
+speakers know nothing of that time. They play what they are sent as soon as they can. Without
+`--in-step` they are sent the stream from the last two seconds that arrived, and play about half
+a second to a second later than the others; after a skip in the track, later still.
+
+With `--in-step` a speaker is sent the stream from the audio that will be due when it has started
+up, `--startup` seconds after it asks for the stream. When the stream runs off the sender's timing,
+as after a skip, the speakers are started afresh: there is a gap of about a second, then they are
+in step again.
+
+```
+OPTIONS="--format flac --in-step --lead 2.5"
+```
+
+It needs the FLAC stream, where a speaker can be started at any frame, and a lead well longer
+than the start-up time: the speakers are started with the difference, `--lead` minus `--startup`
+seconds of audio, which is what tides them over a hiccup in the network. With a longer lead the
+bridge gets the audio that much earlier; the sender keeps it in step all the same.
 
 ## Archive
 

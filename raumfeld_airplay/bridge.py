@@ -18,7 +18,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 
-from . import archive, shairport, streaming
+from . import archive, shairport, streaming, timing
 from .model import Sink, plan_zones
 from .raumfeld import HOST_PORT, RaumfeldHost, Room, discover_host
 from .shairport import PIPE_AHEAD
@@ -54,13 +54,16 @@ class Settings:
     title: str = "AirPlay"          # what the speakers show as playing
     format: str = "mp3"             # what the speakers are sent: one of streaming.FORMATS
     lead: float = PIPE_AHEAD        # seconds before it is due that shairport-sync hands audio over
+    in_step: bool = False           # start the speakers at the audio due when they play, see timing
+    startup: float = 0.6            # how long the speakers take from being handed a stream to playing it
     archive: str = ""               # where complete tracks are archived as files; none if empty
 
 
 class LiveSink(Sink):
     """A sink with what it takes to run it: its shairport-sync, FIFOs, encoder and listeners."""
 
-    def __init__(self, identity: Identity, room: Room, run_dir: str, fmt: streaming.Format) -> None:
+    def __init__(self, identity: Identity, room: Room, run_dir: str, fmt: streaming.Format,
+                 history: float = streaming.HEAD_START) -> None:
         super().__init__(identity.id, room.udn, room.name)
         self.port = identity.port
         self.offset = identity.offset
@@ -75,7 +78,13 @@ class LiveSink(Sink):
         self.tasks: list[asyncio.Task[None]] = []
         self.fds: list[int] = []
         self.listeners: set[Listener] = set()
-        self.recent = streaming.RecentStream()   # the stream's last seconds, a head start for new listeners
+        self.recent = streaming.RecentStream(history)   # the stream's last seconds, a head start for new listeners
+        # For starting the speakers in step:
+        self.pace = timing.Pace()
+        self.fed = 0                # PCM bytes fed to the encoder since it started: where the stream has got to
+        self.block_size = 0         # samples per frame of the encoder's FLAC stream, once its header is known
+        self.last_frame: int | None = None   # number of the last frame the encoder handed over
+        self.start: timing.Start | None = None   # the last start of the speakers in step
         self.listener_ended: tuple[float, str, int, str] | None = None   # when, who, bytes sent, how
         self.renamed = False        # its shairport-sync was stopped to take the room's new name
         self.flushed = True         # the encoder holds no leftover audio from before a pause
@@ -133,7 +142,9 @@ class Bridge:
             return
         if not data:
             return
-        sink.audio_arrived(time.monotonic())
+        now = time.monotonic()
+        sink.audio_arrived(now)
+        sink.pace.arrived(len(data), now)
         sink.flushed = False
         sink.stats["bytes"] += len(data)
         if log.isEnabledFor(logging.DEBUG):   # the level is only reported in the verbose statistics
@@ -163,9 +174,18 @@ class Bridge:
         """PCM on its way to the sink's listeners, through its encoder."""
         if sink.encoder and sink.encoder.returncode is None and sink.encoder.stdin:
             sink.encoder.stdin.write(pcm)
+            sink.fed += len(pcm)
 
     def broadcast(self, sink: LiveSink, data: bytes) -> None:
-        sink.recent.add(data, time.monotonic())
+        now = time.monotonic()
+        if sink.block_size and self.settings.in_step:
+            # Remembered frame by frame, so that a speaker can be started at any frame.
+            for piece, frame in streaming.split_frames(data, sink.last_frame):
+                if frame is not None:
+                    sink.last_frame = frame
+                sink.recent.add(piece, now, None if frame is None else frame * sink.block_size)
+        else:
+            sink.recent.add(data, now)
         for listener in list(sink.listeners):
             if not listener.offer(data, sink.stream_header):
                 log.warning("%s: listener %s stopped reading; dropping it", sink.id, listener.peer)
@@ -183,6 +203,7 @@ class Bridge:
             assert sink.encoder.stdout
             sink.stream_header, beginning = b"", b""
             sink.recent.clear()   # begins with another header
+            sink.fed, sink.block_size, sink.last_frame, sink.start = 0, 0, None, None
             # Large reads, so that what is passed on begins where the encoder began a frame.
             while data := await sink.encoder.stdout.read(65536):
                 if self.format.has_header and not sink.stream_header:
@@ -192,6 +213,7 @@ class Bridge:
                     if length is None:
                         continue
                     sink.stream_header, data = beginning[:length], beginning[length:]
+                    sink.block_size = streaming.flac_block_size(sink.stream_header)
                     if not data:
                         continue
                 self.broadcast(sink, data)
@@ -244,7 +266,11 @@ class Bridge:
         if not playing and not self.lock.locked() and sink.play_key_pressed(time.monotonic()):
             log.info("%s: play pressed on the speakers; asking the sender to play", sink.id)
             asyncio.ensure_future(self.remote(sink, "Play"))
-        for chunk in sink.recent.since(time.monotonic()):
+        if self.settings.in_step:
+            chunks = await self.start_in_step(sink, peer)
+        else:
+            chunks = sink.recent.since(time.monotonic())
+        for chunk in chunks:
             listener.offer(chunk, sink.stream_header)
         sink.listeners.add(listener)
         how = "ended by the bridge"
@@ -266,6 +292,38 @@ class Bridge:
                 if zone.leader == sink.id:
                     zone.last_listener = time.monotonic()
             log.debug("%s: listener gone: %s after %d bytes", sink.id, peer, listener.sent)
+
+    # ------------------------------------------------------------ in step with other AirPlay 2 speakers
+
+    async def start_in_step(self, sink: LiveSink, peer: str) -> list[bytes]:
+        """What to send speakers that fetch the sink's stream: the audio from what will be due when
+        they will have started up, `startup` seconds from now. Waits first, for a moment at most,
+        until the audio flows evenly: while the sender delivers its lead the newest audio isn't
+        the audio due `lead` seconds from now."""
+        began = time.monotonic()
+        while time.monotonic() - began < timing.SETTLE_LIMIT and not sink.pace.steady(time.monotonic()):
+            await asyncio.sleep(0.02)
+        now = time.monotonic()
+        newest = sink.fed // streaming.FRAME_BYTES
+        chunks, begins = sink.recent.starting_at(timing.start_sample(newest, self.settings.lead, self.settings.startup))
+        handed = 0.0 if begins is None else (newest - begins) / streaming.RATE
+        sink.start = timing.Start(now, sink.fed, handed)
+        log.debug("%s: starting %s in step after waiting %.2f s for the audio to flow evenly, with the last %.2f s",
+                  sink.id, peer, now - began, handed)
+        return chunks
+
+    def keep_in_step(self, zone: Zone, leader: LiveSink, now: float) -> None:
+        """Starts the zone's speakers afresh when their stream has run off the sender's timing: the
+        sender skipped or sought, and the audio of the new place poured in on top of what the
+        speakers still had to play, or a gap in the audio was bridged with silence."""
+        start = leader.start
+        if start is None or zone.restart or not leader.listeners or not leader.pace.steady(now):
+            return
+        off = start.off(leader.fed, now)
+        if start.out_of_step(off, now):
+            log.info("%s: the stream is %.2f s %s the sender's timing; starting the speakers afresh", leader.id, abs(off),
+                     "behind" if off > 0 else "ahead of")
+            zone.restart, leader.start = True, None
 
     def describe_listeners(self, sink: LiveSink, now: float) -> str:
         """How the speakers' connections for the sink's stream are doing, for the log."""
@@ -291,7 +349,9 @@ class Bridge:
     # ------------------------------------------------------------ rooms come and go
 
     def add_sink(self, room: Room) -> None:
-        sink = LiveSink(self.store.identity(room.udn, room.name), room, self.settings.run_dir, self.format)
+        # In step, a speaker may be started with up to `lead` seconds of what came before.
+        sink = LiveSink(self.store.identity(room.udn, room.name), room, self.settings.run_dir, self.format,
+                        max(streaming.HEAD_START, self.settings.lead + 1.0))
         loop = asyncio.get_running_loop()
         for path, handler in ((sink.fifo, self.on_audio), (sink.metadata_fifo, self.on_metadata)):
             fd = self.open_fifo(path)
@@ -665,6 +725,8 @@ class Bridge:
                 log.debug("%s: audio in %d bytes/s (expected %d), peak %d of 32767, listeners %d, backlog %d bytes",
                           sink.id, sink.stats["bytes"] / (now - self.stats_since), streaming.PCM_BYTES_PER_SECOND,
                           sink.stats["peak"], len(sink.listeners), max((l.queued for l in sink.listeners), default=0))
+            if sink.start and sink.listeners:
+                log.debug("%s: in step: the stream is %+.3f s off the sender's timing", sink.id, sink.start.off(sink.fed, now))
             sink.stats = {"bytes": 0, "peak": 0}
         self.stats_since = now
 
@@ -688,6 +750,8 @@ class Bridge:
             for zone in self.zones.values():
                 leader = self.sinks[zone.leader]
                 idle = now - leader.last_audio
+                if self.settings.in_step:
+                    self.keep_in_step(zone, leader, now)
                 if idle > 0.15 and leader.listeners:
                     self.feed(leader, gap_filler)   # keeps the speakers' stream alive until the audio arrives
                 elif idle < 0.15 and not leader.listeners and now - zone.last_listener > 15:
