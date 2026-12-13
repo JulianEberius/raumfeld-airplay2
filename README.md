@@ -93,13 +93,16 @@ speakers know nothing of that time. They play what they are sent as soon as they
 a second to a second later than the others; after a skip in the track, later still.
 
 With `--in-step` a speaker is sent the stream from the audio that will be due when it has started
-up, `--startup` seconds after it asks for the stream. Speakers don't take the same time every time,
-so for the next six seconds the bridge reads their position counter, which tells when they began to
-play, and leaves out or puts in what they were late or early by; a short jolt may be heard. From
-then on it keeps the stream where it was, and every two minutes it reads the counter again: the
-speakers' clock and the sender's don't run quite alike, and what the speakers drift by is made up
-as well. When the stream runs off the sender's timing, as after a skip, the speakers are started
-afresh: there is a gap of about a second, then they are in step again.
+up: `--startup` seconds after it asks for the stream at first, then what the speakers of that zone
+took the last times (two rooms together took more than twice as long as one). Speakers don't take
+the same time every time, so for the next six seconds the bridge reads their position counter,
+which tells when they began to play, and leaves out or puts in what they were late or early by; a
+short jolt may be heard. From then on it keeps the stream where it was, and every two minutes it
+reads the counter again: the speakers' clock and the sender's don't run quite alike, and what the
+speakers drift by is made up as well. When the stream runs off the sender's timing, as after a
+skip, the speakers are started afresh: there is a gap of about a second, then they are in step
+again. So are speakers that took so long to start, as when a room joined the zone, that they are
+more than a second off.
 
 What the counter can't tell is how long after it starts the speakers sound, compared with the other
 speakers. That is `--sound-delay`: larger makes the Raumfeld speakers play earlier. It depends on the

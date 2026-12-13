@@ -22,6 +22,7 @@ from __future__ import annotations
 import math
 import statistics
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from .streaming import PCM_BYTES_PER_SECOND, RATE
@@ -37,7 +38,10 @@ MEASURE_SECONDS = 6.0   # how long the speakers' position counter is read after 
 MEASURE_LIMIT = 15.0    # ... and at most, when they are slow to start
 MEASURE_READINGS = 25   # readings that count, before the start is taken as known
 SLOW_ANSWER = 0.3       # a reading that took longer than this says too little
-TOO_FAR = 1.0           # a start found further off than this is left alone: something else is wrong
+TOO_FAR = 1.0           # a start found further off than this is started afresh rather than made up
+TOO_FAR_AGAIN = 60.0    # ... once: a second time within this many seconds it is left alone
+MIN_HANDED = 1.0        # seconds of audio, at least, that speakers started in step are handed at once
+STARTUPS = 5            # start-up times remembered per zone
 KEEP_LOOKS = 10         # once a second: how far the stream has moved, judged by the middle of these
 KEEP_TOLERANCE = 0.03   # seconds it may move before it is put back
 RECOUNT_EVERY = 120.0   # seconds between later readings of the speakers' counter
@@ -75,6 +79,13 @@ class Pace:
         """Whether audio flows evenly: it has flowed for a moment and doesn't pour in. Then the
         newest of it is due `lead` seconds from now, and no more of it is on its way."""
         return now - self.last < BREAK and now - self.flow_began > SETTLED_AFTER and not self.pouring(now)
+
+
+def startup(learned: Iterable[float], default: float, lead: float) -> float:
+    """How long speakers will take to start: the middle of what they took the last times, the
+    default while there is none. Never so long that they would be handed less than MIN_HANDED."""
+    times = list(learned)
+    return min(statistics.median(times) if times else default, lead - MIN_HANDED)
 
 
 def start_sample(newest: int, lead: float, startup: float) -> int:

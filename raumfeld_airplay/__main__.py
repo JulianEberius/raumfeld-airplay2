@@ -11,8 +11,7 @@ import os
 
 from . import __version__, streaming
 from .bridge import Bridge, Settings
-
-MIN_HANDED = 1.0   # seconds of audio, at least, that speakers started in step are handed at once
+from .timing import MIN_HANDED
 
 
 def bundled(home: str, program: str, otherwise: str) -> str:

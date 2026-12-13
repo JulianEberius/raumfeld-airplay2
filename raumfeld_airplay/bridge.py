@@ -17,6 +17,7 @@ import socket
 import statistics
 import time
 import urllib.parse
+from collections import deque
 from dataclasses import dataclass
 
 from . import archive, shairport, streaming, timing
@@ -91,6 +92,7 @@ class LiveSink(Sink):
         self.last_frame: int | None = None   # number of the last frame the encoder handed over
         self.start: timing.Start | None = None   # the last start of the speakers in step
         self.leave_out = 0          # PCM bytes of what comes next still to be left out of the stream
+        self.too_far_at = 0.0       # when a start was last found too far off and started afresh
         self.listener_ended: tuple[float, str, int, str] | None = None   # when, who, bytes sent, how
         self.renamed = False        # its shairport-sync was stopped to take the room's new name
         self.flushed = True         # the encoder holds no leftover audio from before a pause
@@ -130,6 +132,7 @@ class Bridge:
         self.retry_after = 0.0                          # no new attempt before this time, after a failed one
         self.stats_since = time.monotonic()
         self.archiving: set[str] = set()                # tracks being archived, by any speaker
+        self.startups: dict[frozenset[str], deque[float]] = {}   # what the speakers of each zone took to start
 
     # ------------------------------------------------------------ audio and metadata in
 
@@ -345,11 +348,12 @@ class Bridge:
             await asyncio.sleep(0.02)
         now = time.monotonic()
         newest = sink.fed // streaming.FRAME_BYTES
-        chunks, begins = sink.recent.starting_at(timing.start_sample(newest, self.settings.lead, self.settings.startup))
+        startup = timing.startup(self.startups.get(self.zone_key(sink), ()), self.settings.startup, self.settings.lead)
+        chunks, begins = sink.recent.starting_at(timing.start_sample(newest, self.settings.lead, startup))
         handed = 0.0 if begins is None else (newest - begins) / streaming.RATE
         sink.start, sink.leave_out = timing.Start(now, sink.fed, handed), 0
-        log.debug("%s: starting %s in step after waiting %.2f s for the audio to flow evenly, with the last %.2f s",
-                  sink.id, peer, now - began, handed)
+        log.debug("%s: starting %s in step after waiting %.2f s for the audio to flow evenly, with the last %.2f s "
+                  "for a start-up of %.2f s", sink.id, peer, now - began, handed, startup)
         asyncio.ensure_future(self.measure_start(sink, sink.start))
         return chunks
 
@@ -370,9 +374,19 @@ class Bridge:
             return
         off = statistics.median(off for at, off in looks if at >= looks[-1][0] - 2.5)   # it wobbles from moment to moment
         late = timing.lateness(estimate.began, start, self.settings.lead, self.settings.sound_delay, off)
+        # What they took, counted to their sound, is what the next start of this zone goes by.
+        self.startups.setdefault(self.zone_key(sink), deque(maxlen=timing.STARTUPS)).append(
+            estimate.began - start.at + self.settings.sound_delay)
         if abs(late) > timing.TOO_FAR:
-            log.warning("%s: the speakers began %.2f s after they were handed the stream, %.2f s %s; too far to make up",
-                        sink.id, estimate.began - start.at, abs(late), "late" if late > 0 else "early")
+            zone = next((zone for zone in self.zones.values() if zone.leader == sink.id), None)
+            again = time.monotonic() - sink.too_far_at < timing.TOO_FAR_AGAIN
+            log.warning("%s: the speakers began %.2f s after they were handed the stream, %.2f s %s; %s", sink.id,
+                        estimate.began - start.at, abs(late), "late" if late > 0 else "early",
+                        "too far to make up, and so was the last start: leaving them" if again or zone is None
+                        else "too far to make up: starting them afresh")
+            if zone is not None and not again:
+                sink.too_far_at = time.monotonic()
+                zone.restart, sink.start = True, None
             return
         start.settled, start.zero = off, estimate.began
         log.info("%s: the speakers began %.2f s after they were handed the stream (give or take %.0f ms): %.0f ms %s",
@@ -439,6 +453,12 @@ class Bridge:
             await asyncio.to_thread(zone.renderer.set_room_volume, sink.room_udn, volume)
         except Exception as error:
             log.error("couldn't set the volume: %s", error)
+
+    def zone_key(self, sink: LiveSink) -> frozenset[str]:
+        """The rooms of the zone that plays the sink's stream: speakers start faster alone than
+        when several rooms play together."""
+        zone = next((zone for zone in self.zones.values() if zone.leader == sink.id), None)
+        return zone.key if zone else frozenset((sink.id,))
 
     def move(self, sink: LiveSink, later: float) -> None:
         """Makes the sink's speakers play `later` seconds later, or earlier if negative: puts

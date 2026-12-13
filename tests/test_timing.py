@@ -211,3 +211,12 @@ class Drifting(unittest.TestCase):
         self.assertEqual(start.recount(T + 600.0), 0.0)
         self.assertEqual(start.zero, T + 600.0)
         self.assertEqual(timing.Start(at=T, position=0, handed=2.0).recount(T + 0.9), 0.0, "not measured: nothing to go by")
+
+
+class LearningTheStartUp(unittest.TestCase):
+    def test_the_middle_of_the_last_starts(self) -> None:
+        self.assertEqual(timing.startup([], 0.6, lead=2.5), 0.6, "nothing learned yet: the default")
+        self.assertEqual(timing.startup([1.2, 1.4, 3.1], 0.6, lead=2.5), 1.4, "one slow start doesn't count much")
+
+    def test_never_so_long_that_too_little_is_handed_over(self) -> None:
+        self.assertEqual(timing.startup([2.0, 2.2, 2.1], 0.6, lead=2.5), 2.5 - timing.MIN_HANDED)
