@@ -284,6 +284,78 @@ class Flac(unittest.TestCase):
         self.assertEqual(listener.queue.get_nowait(), b"anything")
 
 
+class FlacFrames(unittest.TestCase):
+    """Finding where frames begin in the encoder's stream, so that a speaker can be started at any of them."""
+
+    # The first bytes of frames as ffmpeg wrote them (1152 samples, 44.1 kHz, stereo): what every
+    # header has, the frame's number, the header's checksum. The number takes 1 to 3 bytes here.
+    HEADERS = {0: "fff839a800e1", 1: "fff839a801e6", 127: "fff839a87f9b", 128: "fff839a8c280e7",
+               2047: "fff839a8dfbfe4", 2048: "fff839a8e0a08009"}
+    SHORT_LAST = "fff879a8e0a3b803efce"   # frame 2296, the stream's last: it spells out its own, smaller block size
+
+    @staticmethod
+    def frame(number: int, body: bytes = bytes(40)) -> bytes:
+        return bytes.fromhex(FlacFrames.HEADERS[number]) + body
+
+    def test_the_number_of_the_frame_data_begins_with(self) -> None:
+        for number in self.HEADERS:
+            self.assertEqual(streaming.flac_frame_number(self.frame(number)), number)
+        self.assertEqual(streaming.flac_frame_number(bytes.fromhex(self.SHORT_LAST) + bytes(40)), 2296)
+
+    def test_what_only_looks_like_a_frame_is_none(self) -> None:
+        self.assertIsNone(streaming.flac_frame_number(b"\xff\xf8" + bytes(40)), "the checksum is wrong")
+        damaged = bytearray(self.frame(128))
+        damaged[5] ^= 0x01
+        self.assertIsNone(streaming.flac_frame_number(bytes(damaged)))
+        self.assertIsNone(streaming.flac_frame_number(bytes(40)), "no frame begins here")
+        self.assertIsNone(streaming.flac_frame_number(self.frame(2048)[:6]), "cut off inside the header")
+
+    def test_the_block_size_is_in_the_header(self) -> None:
+        header = bytes.fromhex("664c614300000022" + "0480" + "0480") + bytes(30)
+        self.assertEqual(streaming.flac_block_size(header), streaming.FLAC_BLOCK_SIZE)
+        self.assertEqual(streaming.flac_block_size(b"fLaC"), 0)
+        self.assertIn(str(streaming.FLAC_BLOCK_SIZE), streaming.FLAC.encoder, "the encoder is asked for that size")
+
+    def test_a_piece_of_the_stream_is_cut_where_frames_begin(self) -> None:
+        data = b"end of frame 126" + self.frame(127) + self.frame(128)
+        self.assertEqual(streaming.split_frames(data, 126),
+                         [(b"end of frame 126", None), (self.frame(127), 127), (self.frame(128), 128)])
+        self.assertEqual(streaming.split_frames(self.frame(0) + self.frame(1), None), [(self.frame(0), 0), (self.frame(1), 1)])
+
+    def test_a_frame_counts_only_if_its_number_follows_on(self) -> None:
+        # Frame 0's header inside frame 127's audio: a look-alike, checksum and all.
+        look_alike = self.frame(127, b"audio" + self.frame(0) + b"more audio")
+        self.assertEqual(streaming.split_frames(look_alike + self.frame(128), 126), [(look_alike, 127), (self.frame(128), 128)])
+        # A frame that was missed, its header cut in two by the end of a read, doesn't stop the count.
+        self.assertEqual(streaming.split_frames(self.frame(2048), 2046), [(self.frame(2048), 2048)])
+
+    def test_pieces_add_up_to_the_stream(self) -> None:
+        stream = b"".join(self.frame(number, bytes([number % 251]) * 300) for number in (0, 1, 127, 128))
+        for size in (7, 64, 301, 5000):
+            last: int | None = None
+            rebuilt, numbers = b"", []
+            for start in range(0, len(stream), size):
+                for piece, number in streaming.split_frames(stream[start:start + size], last):
+                    rebuilt += piece
+                    if number is not None:
+                        numbers.append(number)
+                        last = number
+            self.assertEqual(rebuilt, stream)
+            self.assertEqual(numbers, sorted(set(numbers)), "in order, none twice")
+
+    def test_a_speaker_can_be_started_at_the_frame_that_holds_a_sample(self) -> None:
+        recent = streaming.RecentStream(2.0)
+        recent.add(b"tail of a frame", 100.0)
+        for index, number in enumerate((127, 128)):
+            recent.add(self.frame(number), 100.0 + index, number * streaming.FLAC_BLOCK_SIZE)
+        recent.add(b"rest of frame 128", 101.5)
+        self.assertEqual(recent.starting_at(127 * 1152 + 1), ([self.frame(128), b"rest of frame 128"], 128 * 1152))
+        self.assertEqual(recent.starting_at(0), ([self.frame(127), self.frame(128), b"rest of frame 128"], 127 * 1152))
+        self.assertEqual(recent.starting_at(129 * 1152), ([], None), "not there yet")
+        self.assertEqual(recent.since(101.5), [b"tail of a frame", self.frame(127), self.frame(128), b"rest of frame 128"],
+                         "by time, as before")
+
+
 class Titles(unittest.TestCase):
     """Track titles inside the stream, the way internet radio sends them."""
 

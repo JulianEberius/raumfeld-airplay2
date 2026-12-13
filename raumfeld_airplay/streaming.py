@@ -10,7 +10,8 @@ from collections import deque
 from dataclasses import dataclass
 
 RATE, CHANNELS, BITS = 44100, 2, 16
-PCM_BYTES_PER_SECOND = RATE * CHANNELS * BITS // 8
+FRAME_BYTES = CHANNELS * BITS // 8   # one sample of every channel
+PCM_BYTES_PER_SECOND = RATE * FRAME_BYTES
 BACKLOG_SECONDS = 6   # how far a listener may fall behind before it counts as stalled
 HEAD_START = 2.0      # seconds of the stream a speaker is sent at once when it connects
 
@@ -30,8 +31,11 @@ class Format:
 MP3 = Format("mp3", "audio/mpeg",
              "http-get:*:audio/mpeg:DLNA.ORG_PN=MP3;DLNA.ORG_OP=00;DLNA.ORG_FLAGS=01700000000000000000000000000000",
              ("-c:a", "libmp3lame", "-b:a", "320k", "-f", "mp3"), 40_000, False)
+# Short frames (26 ms instead of ffmpeg's 104 ms): a listener can only be started where a frame
+# begins, and the encoder holds back less than a frame of audio.
+FLAC_BLOCK_SIZE = 1152
 FLAC = Format("flac", "audio/flac", "http-get:*:audio/flac:*",
-              ("-c:a", "flac", "-compression_level", "5", "-f", "flac"), 120_000, True)
+              ("-c:a", "flac", "-compression_level", "5", "-frame_size", str(FLAC_BLOCK_SIZE), "-f", "flac"), 120_000, True)
 FORMATS = {fmt.name: fmt for fmt in (MP3, FLAC)}
 
 # Internet radio's way of naming the track inside the stream ("ICY"), for listeners that ask for it:
@@ -126,6 +130,82 @@ def flac_header_length(data: bytes) -> int | None:
             return position
 
 
+def flac_block_size(header: bytes) -> int:
+    """The block size, in samples, that a FLAC stream's header announces: the smallest it will use,
+    which is the size of all its frames but the last. 0 if the header is too short to say."""
+    return int.from_bytes(header[8:10], "big") if len(header) >= 10 and header[:4] == FLAC_MARKER else 0
+
+
+def _crc8(data: bytes) -> int:
+    """The checksum a FLAC frame's header ends with."""
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
+
+
+def flac_frame_number(data: bytes) -> int | None:
+    """The number of the frame that `data` begins with, in a FLAC stream of fixed block size.
+    None if it doesn't begin with a frame's header; the header's checksum tells, since the two
+    bytes a frame starts with also turn up inside frames."""
+    if len(data) < 6 or not data.startswith(FLAC_FRAME_SYNC):
+        return None
+    # After the four bytes that every header has comes the number, written the way UTF-8 writes characters.
+    first = data[4]
+    if first < 0x80:
+        length, number = 1, first
+    else:
+        length, mask = 0, 0x80
+        while first & mask:
+            length, mask = length + 1, mask >> 1
+        if not 2 <= length <= 7 or len(data) < 4 + length:
+            return None
+        number = first & (mask - 1)
+        for byte in data[5:4 + length]:
+            if byte & 0xC0 != 0x80:
+                return None
+            number = (number << 6) | (byte & 0x3F)
+    # A header may go on to spell out its block size (1 or 2 bytes) and its sample rate (1 or 2).
+    end = 4 + length + {6: 1, 7: 2}.get(data[2] >> 4, 0) + {12: 1, 13: 2, 14: 2}.get(data[2] & 0x0F, 0)
+    if len(data) <= end or _crc8(data[:end]) != data[end]:
+        return None
+    return number
+
+
+FRAME_HEADER_BYTES = 16   # no frame header is longer
+
+
+def split_frames(data: bytes, last: int | None) -> list[tuple[bytes, int | None]]:
+    """`data`, a piece of a FLAC stream, cut where its frames begin: (piece, number of the frame it
+    begins with), in order. The first piece's number is None if `data` begins inside a frame.
+
+    `last` is the number of the last frame seen before `data`, None if there was none. A frame
+    counts only if its number follows on from there, which rules out what merely looks like one.
+    A frame whose header is cut off by the end of `data` isn't seen; it stays part of the piece
+    before it, and the frame after it still follows on."""
+    def frame_at(position: int) -> int | None:
+        number = flac_frame_number(data[position:position + FRAME_HEADER_BYTES])
+        if number is None or (last is not None and not last < number <= last + 64):
+            return None
+        return number
+
+    pieces: list[tuple[bytes, int | None]] = []
+    start, begins = 0, frame_at(0)
+    if begins is not None:
+        last = begins
+    position = data.find(FLAC_FRAME_SYNC, 1)
+    while position != -1:
+        number = frame_at(position)
+        if number is not None:
+            pieces.append((data[start:position], begins))
+            start, begins, last = position, number, number
+        position = data.find(FLAC_FRAME_SYNC, position + 1)
+    pieces.append((data[start:], begins))
+    return pieces
+
+
 class Listener:
     """One HTTP connection fetching a stream."""
 
@@ -170,16 +250,26 @@ class RecentStream:
 
     def __init__(self, seconds: float = HEAD_START) -> None:
         self.seconds = seconds
-        self._chunks: deque[tuple[float, bytes]] = deque()
+        self._chunks: deque[tuple[float, bytes, int | None]] = deque()
 
-    def add(self, data: bytes, now: float) -> None:
-        self._chunks.append((now, data))
+    def add(self, data: bytes, now: float, sample: int | None = None) -> None:
+        """`sample`: where in the stream `data` begins, counted in samples, if it begins a frame."""
+        self._chunks.append((now, data, sample))
         while self._chunks and self._chunks[0][0] < now - self.seconds:
             self._chunks.popleft()
 
     def since(self, now: float) -> list[bytes]:
         """What arrived within the last few seconds, oldest first."""
-        return [data for at, data in self._chunks if at >= now - self.seconds]
+        return [data for at, data, _ in self._chunks if at >= now - self.seconds]
+
+    def starting_at(self, sample: int) -> tuple[list[bytes], int | None]:
+        """What is held from the first piece on that begins a frame at or after `sample`, and
+        where that piece begins. Nothing, and None, if no piece held does."""
+        chunks = list(self._chunks)
+        for index, (_, _, begins) in enumerate(chunks):
+            if begins is not None and begins >= sample:
+                return [data for _, data, _ in chunks[index:]], begins
+        return [], None
 
     def clear(self) -> None:
         self._chunks.clear()
