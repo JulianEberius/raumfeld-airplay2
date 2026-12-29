@@ -241,12 +241,13 @@ sequenceDiagram
         <tbody>
           <tr><td>Pi, shairport-sync</td><td class="num">TCP 7000, 7001, …</td><td>AirPlay 2 sessions, one port per room</td><td><span class="tag audio">sound</span></td></tr>
           <tr><td>Pi, nqptp</td><td class="num">UDP 319, 320</td><td>Clock sync with the sender</td><td><span class="tag control">control</span></td></tr>
-          <tr><td>Pi, bridge</td><td class="num">TCP 8090</td><td>One <code>/stream/ROOM.flac</code> per room for the speakers; <code>/volume</code>, <code>/event</code> and <code>/status</code> locally</td><td><span class="tag audio">sound</span></td></tr>
-          <tr><td>Pi, D-Bus</td><td class="num">system bus</td><td>Remote-control commands to each instance: pause, play, AirPlay volume</td><td><span class="tag control">control</span></td></tr>
+          <tr><td>Pi, bridge</td><td class="num">TCP 8090</td><td>One <code>/stream/ROOM.flac</code> per room for the speakers; <code>/volume</code> and <code>/event</code> locally</td><td><span class="tag audio">sound</span></td></tr>
+          <tr><td>Pi, bridge</td><td class="num">TCP 8090</td><td><code>/status</code> as text and the JSON API for apps under <code>/api/v1</code>: status, and switching the archive’s recording</td><td><span class="tag control">control</span></td></tr>
+          <tr><td>Pi, D-Bus</td><td class="num">system bus</td><td>Remote-control commands to each instance: pause, play, AirPlay volume. The bridge’s own announcement, handed to Avahi</td><td><span class="tag control">control</span></td></tr>
           <tr><td>Raumfeld host</td><td class="num">TCP 47365</td><td>Rooms and zones: <code>getZones</code>, <code>connectRoomToZone</code>, <code>dropRoomJob</code>, <code>listDevices</code></td><td><span class="tag control">control</span></td></tr>
           <tr><td>Raumfeld host</td><td class="num">TCP, varies</td><td>The zone player’s UPnP control address, read from <code>listDevices</code></td><td><span class="tag control">control</span></td></tr>
           <tr><td>Network</td><td class="num">UDP 1900</td><td>SSDP search for the host, as a fallback</td><td><span class="tag control">control</span></td></tr>
-          <tr><td>Network</td><td class="num">UDP 5353</td><td>mDNS announcement of the AirPlay speakers</td><td><span class="tag control">control</span></td></tr>
+          <tr><td>Network</td><td class="num">UDP 5353</td><td>mDNS announcement of the AirPlay speakers, and of the bridge itself as <code>_rf-airplay._tcp</code></td><td><span class="tag control">control</span></td></tr>
         </tbody>
       </table>
     </div>
@@ -265,7 +266,10 @@ sequenceDiagram
           <tr><td><code>upnp</code></td><td>SOAP calls on a zone’s player and the description of the stream.</td></tr>
           <tr><td><code>shairport</code></td><td>Each instance’s configuration, its metadata feed and the D-Bus remote commands.</td></tr>
           <tr><td><code>streaming</code></td><td>The formats, the ffmpeg command and the listeners fetching a stream.</td></tr>
-          <tr><td><code>store</code></td><td>What is remembered across restarts: each room’s identity and the host’s address.</td></tr>
+          <tr><td><code>store</code></td><td>What is remembered across restarts: each room’s identity, the host’s address and whether the archive records.</td></tr>
+          <tr><td><code>archive</code></td><td>Cutting what plays into tracks and writing the complete ones as tagged files.</td></tr>
+          <tr><td><code>api</code></td><td>The JSON API’s requests and answers.</td></tr>
+          <tr><td><code>announce</code></td><td>The bridge’s DNS-SD announcement through Avahi, and the little of D-Bus that takes.</td></tr>
         </tbody>
       </table>
     </div>

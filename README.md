@@ -10,6 +10,8 @@ Linux machine on the same network, such as a Raspberry Pi.
 - Pause, play and volume work from the sender and from the keys on the speakers.
 - The Raumfeld app shows the playing track's artist and title.
 - Steps aside when another source, such as Spotify, takes a room.
+- Can keep an archive of what plays, as tagged files, and has a small API for apps: status, and
+  switching the archive's recording off and on.
 
 How it works is described in `protocol-flow.html`.
 
@@ -28,7 +30,7 @@ sudo apt install ./raumfeld-airplay_*.deb
 That is all: the bridge starts, finds the Raumfeld system on its own and offers one AirPlay
 speaker per room. There are packages for Debian 13 and 12 (which Raspberry Pi OS is based on),
 for arm64 (Raspberry Pi 3 and later with a 64-bit system) and amd64. The package's name says
-which: `raumfeld-airplay_1.0.0+debian13_arm64.deb`.
+which: `raumfeld-airplay_1.2.0+debian13_arm64.deb`.
 
 The package brings its own copies of [shairport-sync](https://github.com/mikebrady/shairport-sync)
 and [nqptp](https://github.com/mikebrady/nqptp) in `/opt/raumfeld-airplay/bin`, and runs both
@@ -69,7 +71,8 @@ OPTIONS="--max-volume 70 --format flac"
 | `--format flac\|mp3` | flac, as installed | What the speakers are sent |
 | `--host ADDRESS` | found over SSDP | The Raumfeld host's IP address |
 | `--grace SECONDS` | 60 | How long a room may be missing before its AirPlay speaker is removed |
-| `--archive DIRECTORY` | off | Archive every track heard whole; see [Archive](#archive) |
+| `--archive DIRECTORY` | none | Where every track heard whole is archived; see [Archive](#archive). Recording is on unless switched off over the [API](#api) |
+| `--port N` | 8090 | The HTTP port: the speakers' streams, the status and the [API](#api). The bridge announces itself with it |
 | `--verbose` | off | Also log routine events |
 
 `cd /opt/raumfeld-airplay && python3 -m raumfeld_airplay --help` lists all of them. After a
@@ -94,7 +97,12 @@ as `cover.jpg`. Tracks already in the archive, as M4A (also protected M4P from o
 purchases), FLAC, MP3, Opus, Ogg, AIFF or WAV, are skipped. The layout is the one
 the Music app and iTunes use for their folders, so the archive can share a folder with a library
 exported from them. Tracks that were skipped, seeked in or only partly heard are not kept;
-pausing is fine. Off unless the option is given.
+pausing is fine. There is no archive unless the option is given.
+
+Recording can be switched off and on while the bridge runs, over the [API](#api). Switching off
+ends what is being recorded: a track that was not heard to its end leaves nothing behind.
+Switching on begins with the next track. The bridge remembers the switch across restarts; it is
+on until somebody switches it off.
 
 The directory must be writable by the service's user, `raumfeld-airplay`:
 
@@ -121,6 +129,74 @@ curl http://127.0.0.1:8090/status
 journalctl -u raumfeld-airplay -f
 ```
 
+## API
+
+For apps, the bridge answers JSON under `/api/v1` on its HTTP port, to anyone on the local
+network, as `/status` does.
+
+| Request | Answer |
+|---|---|
+| `GET /api/v1/status` | The bridge's version, its rooms and the zones it plays |
+| `GET /api/v1/recording` | Whether the archive records, and the tracks the recorders hold right now |
+| `PUT /api/v1/recording` with `{"enabled": false}` or `{"enabled": true}` | Switches recording, and answers as the `GET` does |
+
+```bash
+curl http://pi.local:8090/api/v1/recording
+```
+
+```json
+{"available": true, "enabled": true, "directory": "/srv/music-archive", "takes": [
+  {"sink": "wohnzimmer", "room": "Wohnzimmer", "artist": "Pink Floyd", "album": "Wish You Were Here",
+   "title": "Shine On You Crazy Diamond (Pts. 1-5)", "state": "recording", "position": 211.5, "duration": 811.0}]}
+```
+
+`available` says whether the bridge runs with `--archive`, `directory` is where that points. A
+take is a track as a room plays it: `recording`; `skipped`, as it is in the archive already or
+another room is recording it; `missed`, as its beginning wasn't heard or it was seeked in; or
+`waiting` for its audio. `position` is how far into the track it is, in seconds.
+
+```bash
+curl -X PUT -d '{"enabled": false}' http://pi.local:8090/api/v1/recording
+```
+
+```bash
+curl http://pi.local:8090/api/v1/status
+```
+
+```json
+{"version": "1.2.0", "api": 1, "rooms": [
+  {"id": "wohnzimmer", "room": "Wohnzimmer", "port": 7001, "session_open": true, "playing": true,
+   "sender": "192.168.0.56", "volume": 61, "yielded": false, "listeners": 1,
+   "track": {"artist": "Pink Floyd", "album": "Wish You Were Here", "title": "Shine On You Crazy Diamond (Pts. 1-5)"}}],
+ "zones": [{"rooms": ["wohnzimmer"], "leader": "wohnzimmer"}]}
+```
+
+`port` is the room's AirPlay port, `sender` the address of the device playing to it, `volume`
+is on Raumfeld's scale of 0 to 100, and `yielded` says that the room was given another source
+and is left alone. `sender`, `volume` and `track` are `null` while not known.
+
+Errors are answered as `{"error": "..."}`: 400 for a request that isn't understood, 405 for a
+method a path doesn't take, 409 when recording is switched on a bridge that runs without
+`--archive`.
+
+### Finding the bridge
+
+While it runs, the bridge announces itself on the network as a DNS-SD (Bonjour) service of type
+`_rf-airplay._tcp`, named `Raumfeld AirPlay bridge on HOSTNAME`, on its HTTP port, with the TXT
+records `version` (the bridge's), `api=1` and `path=/api/v1`. An app browses for that type
+instead of asking for an address:
+
+```bash
+dns-sd -B _rf-airplay._tcp
+```
+
+```bash
+avahi-browse -rt _rf-airplay._tcp
+```
+
+It is published through the system's Avahi, over D-Bus, and is gone when the bridge stops. If it
+can't be published the bridge says so in its log and works as before.
+
 ## Remove
 
 ```bash
@@ -135,7 +211,8 @@ sudo apt remove raumfeld-airplay
   needs: Python, ffmpeg, Avahi and the libraries shairport-sync uses.
 - The Raumfeld system on the same network.
 - TCP port 8090 and, per room, one port from 7000 upward; UDP ports 319 and 320 for the clock
-  that AirPlay 2 needs.
+  that AirPlay 2 needs. Port 8090 is open to the local network without a password, as the
+  speakers need it; keep it from the internet.
 
 ## Working on it
 

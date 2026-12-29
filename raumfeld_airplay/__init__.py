@@ -9,6 +9,8 @@
     streaming  PCM to FLAC or MP3 over HTTP
     store      what is kept between runs
     archive    complete tracks as tagged files, if asked for
+    api        the JSON API: reading requests, wording answers
+    announce   making the bridge findable on the network, through Avahi
 """
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
