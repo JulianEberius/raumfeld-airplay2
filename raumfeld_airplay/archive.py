@@ -252,6 +252,15 @@ class Recorder:
             self._finish(take)
         self.takes, self.waiting, self.clock, self.last_record, self.last_owner = [], [], None, None, None
 
+    def progress(self, take: Take) -> float:
+        """How far into its track a take is, in seconds: what was recorded of it, or for a track
+        that isn't recorded, where the audio has got to."""
+        if take.state == "recording":
+            return take.position
+        if self.clock is None:
+            return 0.0
+        return min(max(self.clock - take.track.start, 0.0), take.track.duration)
+
     def idle(self) -> None:
         """No audio for a while: a track that has been heard to its end is finished now, rather
         than when the next audio arrives."""

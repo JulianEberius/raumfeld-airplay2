@@ -32,7 +32,8 @@ def parse(arguments: list[str] | None = None) -> tuple[Settings, bool]:
     add("--shairport", default=defaults.shairport, help="the shairport-sync to run")
     add("--nqptp", default=defaults.nqptp,
         help="the nqptp to run; empty to run none, on a machine that runs its own")
-    add("--port", type=int, default=defaults.port, help="HTTP port the speakers fetch the streams from")
+    add("--port", type=int, default=defaults.port,
+        help="HTTP port the speakers fetch the streams from; the API is there too")
     add("--airplay-port", type=int, default=defaults.airplay_port, help="port of the first room's AirPlay speaker")
     add("--first-offset", type=int, default=defaults.first_offset, help="first AirPlay device ID offset to hand out")
     add("--host", default=defaults.host, help="the Raumfeld host's IP; found over SSDP if empty")
@@ -48,7 +49,8 @@ def parse(arguments: list[str] | None = None) -> tuple[Settings, bool]:
     add("--title", default=defaults.title, help="what the speakers show as playing")
     add("--format", default=defaults.format, choices=sorted(streaming.FORMATS), help="what the speakers are sent")
     add("--archive", default=defaults.archive, metavar="DIRECTORY",
-        help="archive every track heard whole as DIRECTORY/artist/album/NN title.flac, skipping those there already")
+        help="archive every track heard whole as DIRECTORY/artist/album/NN title.m4a, skipping those there already; "
+             "recording can then be switched off and on over the API")
     parser.add_argument("--version", action="version", version=__version__)
     add("--verbose", action="store_true",
         help="also log routine events: sender reports, volume steps, listeners, audio statistics")

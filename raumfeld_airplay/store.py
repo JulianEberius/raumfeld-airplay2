@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""What the bridge keeps between runs: where the Raumfeld host is, and each room's identity.
+"""What the bridge keeps between runs: where the Raumfeld host is, each room's identity, and
+whether the archive records.
 
 A room's identity is what a sender recognises its AirPlay speaker by: its AirPlay device ID
 (the machine's own plus an offset) and port, and the name tag the bridge uses for its files
@@ -40,6 +41,7 @@ class Store:
     def __init__(self, directory: str, first_port: int = 7000, first_offset: int = 0) -> None:
         self._rooms_file = os.path.join(directory, "rooms.json")
         self._host_file = os.path.join(directory, "host")
+        self._recording_file = os.path.join(directory, "recording")
         self._first_port = first_port
         self._first_offset = first_offset
         self._rooms: dict[str, Identity] = {}
@@ -82,3 +84,18 @@ class Store:
                 file.write(address + "\n")
         except OSError as error:
             log.warning("couldn't remember the host: %s", error)
+
+    def recording(self) -> bool:
+        """Whether the archive records. It does until it is switched off."""
+        try:
+            with open(self._recording_file) as file:
+                return file.read().strip() != "off"
+        except OSError:
+            return True
+
+    def set_recording(self, enabled: bool) -> None:
+        try:
+            with open(self._recording_file, "w") as file:
+                file.write("on\n" if enabled else "off\n")
+        except OSError as error:
+            log.warning("couldn't remember that recording is %s: %s", "on" if enabled else "off", error)

@@ -52,7 +52,7 @@ class NowPlaying:
     def __init__(self) -> None:
         self.title = self.artist = self.album = ""
         self._changed_at = 0.0
-        self._settled = ""
+        self._settled = ("", "", "")
 
     def report(self, code: str, value: str, now: float) -> None:
         """One of the track's details, as the sender reports it."""
@@ -65,12 +65,17 @@ class NowPlaying:
         for code in self.FIELDS:
             self.report(code, "", now)
 
-    def text(self, now: float) -> str:
-        """The track in one line, "artist - title", as internet radio announces it. While details
-        are still arriving this is the previous track, so that the two never get mixed."""
+    def settled(self, now: float) -> tuple[str, str, str]:
+        """The track's artist, album and title. While details are still arriving this is the
+        previous track, so that the two never get mixed."""
         if now - self._changed_at >= TRACK_SETTLE_SECONDS:
-            self._settled = " - ".join(part for part in (self.artist, self.title) if part)
+            self._settled = (self.artist, self.album, self.title)
         return self._settled
+
+    def text(self, now: float) -> str:
+        """The track in one line, "artist - title", as internet radio announces it."""
+        artist, _, title = self.settled(now)
+        return " - ".join(part for part in (artist, title) if part)
 
 
 class Sink:

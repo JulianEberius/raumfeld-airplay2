@@ -15,10 +15,9 @@ import logging
 import os
 import socket
 import time
-import urllib.parse
 from dataclasses import dataclass
 
-from . import archive, shairport, streaming
+from . import __version__, api, archive, shairport, streaming
 from .model import Sink, plan_zones
 from .raumfeld import HOST_PORT, RaumfeldHost, Room, discover_host
 from .store import Identity, Store
@@ -40,7 +39,7 @@ class Settings:
     hook_dir: str = "/opt/raumfeld-airplay"       # where event-hook and volume-hook are
     shairport: str = "shairport-sync"             # the shairport-sync to run, one instance per room
     nqptp: str = ""                 # the nqptp to run for them; none if empty, for a machine that runs its own
-    port: int = 8090                # HTTP: streams for the speakers, hooks and status locally
+    port: int = 8090                # HTTP: streams for the speakers, the hooks locally, status and the API
     airplay_port: int = 7000        # port of the first room's AirPlay speaker
     first_offset: int = 0           # first AirPlay device ID offset to hand out
     host: str = ""                  # the Raumfeld host's address; found over SSDP if empty
@@ -52,7 +51,7 @@ class Settings:
     discover_interval: float = 10.0  # seconds between looks at the rooms
     title: str = "AirPlay"          # what the speakers show as playing
     format: str = "mp3"             # what the speakers are sent: one of streaming.FORMATS
-    archive: str = ""               # where complete tracks are archived as files; none if empty
+    archive: str = ""               # where complete tracks are archived as files; no archive if empty
 
 
 class LiveSink(Sink):
@@ -78,7 +77,7 @@ class LiveSink(Sink):
         self.renamed = False        # its shairport-sync was stopped to take the room's new name
         self.flushed = True         # the encoder holds no leftover audio from before a pause
         self.stats = {"bytes": 0, "peak": 0}
-        self.recorder: archive.Recorder | None = None   # if the bridge archives what plays
+        self.recorder: archive.Recorder | None = None   # while the bridge archives what plays
         self.track_due = 0.0        # when to read the sender's now-playing record next (monotonic); 0: no need
 
 
@@ -113,6 +112,9 @@ class Bridge:
         self.retry_after = 0.0                          # no new attempt before this time, after a failed one
         self.stats_since = time.monotonic()
         self.archiving: set[str] = set()                # tracks being archived, by any speaker
+        self.open_writer: archive.OpenWriter = archive.FileWriter
+        # The archive's switch: there is one if there is a directory, and it is on until switched off.
+        self.recording = bool(settings.archive) and self.store.recording()
 
     # ------------------------------------------------------------ audio and metadata in
 
@@ -204,9 +206,8 @@ class Bridge:
         local = peer in LOCAL_ADDRESSES
         try:
             request = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
-            method, target, *_ = request.split(b"\r\n", 1)[0].decode(errors="replace").split(" ") + ["", ""]
-            path, _, query_string = target.partition("?")
-            query = {key: values[0] for key, values in urllib.parse.parse_qs(query_string).items()}
+            asked = api.parse_request(request)
+            method, path, query = asked.method, asked.path, asked.query
             stream_of = next((sink for sink in self.sinks.values() if sink.path == path), None)
             sink = self.sinks.get(query.get("sink", ""))
             if stream_of:
@@ -223,6 +224,8 @@ class Bridge:
                 body = self.status().encode()
                 writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n"
                              + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            elif path == api.ROOT or path.startswith(api.ROOT + "/"):
+                writer.write(await self.serve_api(method, path, request, reader))
             else:
                 writer.write(NOT_FOUND)
             await writer.drain()
@@ -230,6 +233,71 @@ class Bridge:
             pass
         finally:
             writer.close()
+
+    async def serve_api(self, method: str, path: str, head: bytes, reader: asyncio.StreamReader) -> bytes:
+        """Reads the rest of a request to the API and returns the response to it."""
+        try:
+            length = api.body_length(head)
+            body = await asyncio.wait_for(reader.readexactly(length), timeout=10) if length else b""
+            return api.response(200, self.api(method, path, body))
+        except api.Refusal as refused:
+            return api.refusal(refused)
+
+    def api(self, method: str, path: str, body: bytes) -> object:
+        """What the API answers to a request; a Refusal if that is an error."""
+        if path == api.ROOT + "/recording":
+            if method == "GET":
+                return self.recording_state()
+            if method != "PUT":
+                raise api.Refusal(405, f"{method} is not for {path}", allow="GET, PUT")
+            enabled = api.wanted_recording(body)
+            if not self.settings.archive:
+                raise api.Refusal(409, "recording is not available: the bridge runs without --archive DIRECTORY")
+            self.set_recording(enabled)
+            return self.recording_state()
+        if path == api.ROOT + "/status":
+            if method != "GET":
+                raise api.Refusal(405, f"{method} is not for {path}", allow="GET")
+            return self.status_report(time.monotonic())
+        raise api.Refusal(404, f"there is no {path}")
+
+    def recording_state(self) -> dict[str, object]:
+        return {"available": bool(self.settings.archive), "enabled": self.recording,
+                "directory": self.settings.archive or None,
+                "takes": [take for sink in self.sinks.values() if sink.recorder
+                          for take in api.takes(sink.id, sink.room_name, sink.recorder)]}
+
+    def status_report(self, now: float) -> dict[str, object]:
+        """What /status says, for a program to read."""
+        rooms: list[dict[str, object]] = []
+        for sink in self.sinks.values():
+            artist, album, title = sink.now_playing.settled(now)
+            rooms.append({
+                "id": sink.id, "room": sink.room_name, "port": sink.port, "session_open": sink.session_open,
+                "playing": now - sink.last_audio < 1.0, "sender": sink.client, "volume": sink.volume,
+                "track": {"artist": artist, "album": album, "title": title} if artist or title else None,
+                "yielded": sink.yielded, "listeners": len(sink.listeners)})
+        zones = [{"rooms": sorted(zone.key), "leader": zone.leader} for zone in self.zones.values()]
+        return {"version": __version__, "api": api.VERSION, "rooms": rooms, "zones": zones}
+
+    def set_recording(self, enabled: bool) -> None:
+        """Switches the archive's recording, and remembers it for the next run. Off ends the takes
+        in progress as a sender leaving does: a track heard to its end is kept, any other is
+        dropped together with its hidden file. On begins with the next track, as after a start."""
+        if enabled == self.recording or not self.settings.archive:
+            return
+        self.recording = enabled
+        self.store.set_recording(enabled)
+        for sink in self.sinks.values():
+            if enabled:
+                sink.recorder = self.new_recorder()
+            elif sink.recorder:
+                sink.recorder.stop()
+                sink.recorder = None
+        log.info("archive: recording switched %s", "on" if enabled else "off")
+
+    def new_recorder(self) -> archive.Recorder:
+        return archive.Recorder(self.settings.archive, self.open_writer, self.archiving)
 
     async def serve_stream(self, sink: LiveSink, method: str, writer: asyncio.StreamWriter, peer: str,
                            titles: bool) -> None:
@@ -296,8 +364,8 @@ class Bridge:
             sink.fds.append(fd)
             loop.add_reader(fd, handler, fd, sink)
         sink.tasks = [asyncio.ensure_future(self.run_encoder(sink)), asyncio.ensure_future(self.run_shairport(sink))]
-        if self.settings.archive:
-            sink.recorder = archive.Recorder(self.settings.archive, archive.FileWriter, self.archiving)
+        if self.recording:
+            sink.recorder = self.new_recorder()
         self.sinks[sink.id] = sink
         log.info("%s: AirPlay speaker %r added (port %d)", sink.id, room.name, sink.port)
 
@@ -696,6 +764,8 @@ class Bridge:
         os.makedirs(self.settings.run_dir, exist_ok=True)
         server = await asyncio.start_server(self.handle_http, "0.0.0.0", self.settings.port)
         log.info("serving on port %d; looking for Raumfeld rooms", self.settings.port)
+        if self.settings.archive and not self.recording:
+            log.info("archive: recording is switched off")
         async with server:
             if self.settings.nqptp:
                 asyncio.ensure_future(self.run_nqptp())
