@@ -15,9 +15,10 @@ import logging
 import os
 import socket
 import time
+from collections import deque
 from dataclasses import dataclass
 
-from . import __version__, announce, api, archive, shairport, streaming
+from . import __version__, announce, api, archive, diagnostics, shairport, streaming
 from .model import Sink, plan_zones
 from .raumfeld import HOST_PORT, RaumfeldHost, Room, discover_host
 from .store import Identity, Store
@@ -51,13 +52,45 @@ class Settings:
     discover_interval: float = 10.0  # seconds between looks at the rooms
     title: str = "AirPlay"          # what the speakers show as playing
     format: str = "mp3"             # what the speakers are sent: one of streaming.FORMATS
+    head_start: float = streaming.HEAD_START   # seconds of the stream a speaker is sent at once when it connects
     archive: str = ""               # where complete tracks are archived as files; no archive if empty
+
+
+class LiveListener(Listener):
+    """A listener with its connection, and what is noted of it in case the sound drops."""
+
+    def __init__(self, peer: str, fmt: streaming.Format, titles: bool, head_start: float,
+                 reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        super().__init__(peer, fmt, titles, head_start)
+        self.reader, self.writer = reader, writer
+        self.fetch = diagnostics.Fetch(peer, self.connected)
+        # The kernel's view of the connection, about once a second, with when it was read.
+        self.samples: deque[tuple[float, diagnostics.TcpInfo]] = deque(maxlen=diagnostics.SAMPLES_KEPT)
+        self.sampled = 0.0
+        self.buffered = 0           # bytes written to the connection that hadn't reached the socket then
+        self.peer_closed = False    # the other side has closed its end
+
+    def sample(self, now: float) -> int:
+        """Looks at the connection, as it has to be done before its end: afterwards there is
+        nothing to ask. Returns how many segments the kernel has sent again since the last look."""
+        self.sampled = now
+        self.peer_closed = self.peer_closed or self.reader.at_eof()
+        if self.writer.transport.is_closing():
+            return 0
+        self.buffered = self.writer.transport.get_write_buffer_size()
+        info = diagnostics.read_tcp_info(self.writer.get_extra_info("socket"))
+        if info is None:
+            return 0
+        resent = info.total_retrans - (self.samples[-1][1].total_retrans if self.samples else 0)
+        self.samples.append((now, info))
+        return max(resent, 0)
 
 
 class LiveSink(Sink):
     """A sink with what it takes to run it: its shairport-sync, FIFOs, encoder and listeners."""
 
-    def __init__(self, identity: Identity, room: Room, run_dir: str, fmt: streaming.Format) -> None:
+    def __init__(self, identity: Identity, room: Room, run_dir: str, fmt: streaming.Format,
+                 head_start: float = streaming.HEAD_START) -> None:
         super().__init__(identity.id, room.udn, room.name)
         self.port = identity.port
         self.offset = identity.offset
@@ -71,9 +104,12 @@ class LiveSink(Sink):
         self.encoder: asyncio.subprocess.Process | None = None   # its ffmpeg
         self.tasks: list[asyncio.Task[None]] = []
         self.fds: list[int] = []
-        self.listeners: set[Listener] = set()
-        self.recent = streaming.RecentStream()   # the stream's last seconds, a head start for new listeners
+        self.listeners: set[LiveListener] = set()
+        self.recent = streaming.RecentStream(head_start)   # the stream's last seconds, a head start for new listeners
         self.listener_ended: tuple[float, str, int, str] | None = None   # when, who, bytes sent, how
+        self.fetches: deque[diagnostics.Fetch] = deque(maxlen=32)   # the latest requests for the stream
+        self.last_output = 0.0      # when the encoder last produced data
+        self.retransmits = 0        # segments the kernel had to send the listeners again, in all
         self.renamed = False        # its shairport-sync was stopped to take the room's new name
         self.flushed = True         # the encoder holds no leftover audio from before a pause
         self.stats = {"bytes": 0, "peak": 0}
@@ -84,7 +120,8 @@ class LiveSink(Sink):
 class Zone:
     """A Raumfeld zone this bridge is playing a stream in."""
 
-    def __init__(self, key: frozenset[str], leader: str, renderer: Renderer, url: str) -> None:
+    def __init__(self, key: frozenset[str], leader: str, renderer: Renderer, url: str,
+                 start: diagnostics.Start | None = None) -> None:
         self.key = key                # ids of the sinks whose rooms form the zone
         self.leader = leader          # id of the sink whose stream the zone plays
         self.renderer = renderer
@@ -96,6 +133,16 @@ class Zone:
         self.last_listener = time.monotonic()
         self.located_at = time.monotonic()      # when the rooms' whereabouts were last checked
         self.strays: set[str] = set()           # sinks whose rooms weren't with the zone at that check
+        self.start = start            # how its start goes, until that has been told
+        self.states: deque[tuple[float, str]] = deque(maxlen=12)   # the transport states polled, with when each began
+        self.health = diagnostics.Health(self.started)
+        self.counted_retransmits: int | None = None   # how many of the leader's the health has counted
+
+    @property
+    def settled(self) -> bool:
+        """Whether the start is over. From then on the host has no reason that the bridge knows
+        of to end the stream's connection or to make another."""
+        return self.start is None or self.start.reported
 
 
 class Bridge:
@@ -165,10 +212,11 @@ class Bridge:
             sink.encoder.stdin.write(pcm)
 
     def broadcast(self, sink: LiveSink, data: bytes) -> None:
-        sink.recent.add(data, time.monotonic())
+        sink.last_output = time.monotonic()
+        sink.recent.add(data, sink.last_output)
         for listener in list(sink.listeners):
-            if not listener.offer(data, sink.stream_header):
-                log.warning("%s: listener %s stopped reading; dropping it", sink.id, listener.peer)
+            if not listener.offer(data, sink.stream_header, sink.last_output):
+                self.listener_ended(sink, listener, dropped=True)   # it stopped reading
                 sink.listeners.discard(listener)
                 listener.abandon()
                 for zone in self.zones.values():
@@ -211,7 +259,7 @@ class Bridge:
             stream_of = next((sink for sink in self.sinks.values() if sink.path == path), None)
             sink = self.sinks.get(query.get("sink", ""))
             if stream_of:
-                await self.serve_stream(stream_of, method, writer, peer, streaming.wants_titles(request))
+                await self.serve_stream(stream_of, method, reader, writer, peer, streaming.wants_titles(request))
             elif path == "/volume" and local and sink:      # from volume-hook
                 asyncio.ensure_future(self.sender_set_volume(sink, query.get("airplay", "")))
                 writer.write(NO_CONTENT)
@@ -229,7 +277,7 @@ class Bridge:
             else:
                 writer.write(NOT_FOUND)
             await writer.drain()
-        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, ConnectionError):
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):   # a timeout is an OSError too
             pass
         finally:
             writer.close()
@@ -299,46 +347,121 @@ class Bridge:
     def new_recorder(self) -> archive.Recorder:
         return archive.Recorder(self.settings.archive, self.open_writer, self.archiving)
 
-    async def serve_stream(self, sink: LiveSink, method: str, writer: asyncio.StreamWriter, peer: str,
-                           titles: bool) -> None:
+    async def serve_stream(self, sink: LiveSink, method: str, reader: asyncio.StreamReader,
+                           writer: asyncio.StreamWriter, peer: str, titles: bool) -> None:
         writer.write(streaming.stream_response(self.format, titles, self.settings.title))
+        now = time.monotonic()
+        settled = self.settled_zone(sink)
         if method == "HEAD":
+            sink.fetches.append(diagnostics.Fetch(peer, now, head=True, ended=now, how="answered"))
+            if settled:
+                log.info("%s: the host (%s) asked for the stream's headers during play", sink.id, peer)
             return
-        listener = Listener(peer, self.format, titles)
-        log.debug("%s: listener connected: %s%s", sink.id, peer, ", wants track titles" if titles else "")
+        listener = LiveListener(peer, self.format, titles, self.settings.head_start, reader, writer)
+        sink.fetches.append(listener.fetch)
+        if settled:
+            # Not at a start, where the host connects because the bridge told it to play.
+            settled.health.connections += 1
+            log.warning("%s: the host (%s) fetched the stream anew during play, %s", sink.id, peer,
+                        diagnostics.describe_refetch(list(sink.fetches), settled.states, now))
+        else:
+            log.debug("%s: listener connected: %s%s", sink.id, peer, ", wants track titles" if titles else "")
         playing = any(zone.leader == sink.id for zone in self.zones.values())
-        if not playing and not self.lock.locked() and sink.play_key_pressed(time.monotonic()):
+        if not playing and not self.lock.locked() and sink.play_key_pressed(now):
             log.info("%s: play pressed on the speakers; asking the sender to play", sink.id)
             asyncio.ensure_future(self.remote(sink, "Play"))
-        for chunk in sink.recent.since(time.monotonic()):
-            listener.offer(chunk, sink.stream_header)
+        for produced, chunk in sink.recent.pieces(now):
+            listener.offer(chunk, sink.stream_header, produced)
         sink.listeners.add(listener)
-        how = "ended by the bridge"
+        error: OSError | None = None
         try:
-            while (data := await listener.queue.get()) is not None:
-                listener.queued -= len(data)
+            while (data := await listener.next()) is not None:
                 if listener.titles:
                     data = listener.titles.weave(data, sink.now_playing.text(time.monotonic()))
                 writer.write(data)
                 await writer.drain()
-                listener.sent += len(data)
-                listener.last_sent = time.monotonic()
-        except ConnectionError as error:
-            how = f"closed by the speakers ({error.__class__.__name__})"
+                listener.took(len(data), time.monotonic())
+        except OSError as caught:   # the connection broke: closed or reset by the host, or timed out
+            # What broke it is with the reader; writing may only say that the connection is lost.
+            broke = reader.exception()
+            error = broke if isinstance(broke, OSError) else caught
         finally:
-            sink.listener_ended = (time.monotonic(), peer, listener.sent, how)
+            self.listener_ended(sink, listener, error)
             sink.listeners.discard(listener)
             for zone in self.zones.values():
                 if zone.leader == sink.id:
                     zone.last_listener = time.monotonic()
-            log.debug("%s: listener gone: %s after %d bytes", sink.id, peer, listener.sent)
+
+    def settled_zone(self, sink: LiveSink) -> Zone | None:
+        """The zone that plays the sink's stream, once its start is over. While there is one,
+        a connection for the stream that ends or begins is one the bridge didn't ask for:
+        before it stops or restarts a zone, the bridge takes the zone off its list."""
+        return next((zone for zone in self.zones.values() if zone.leader == sink.id and zone.settled), None)
+
+    def listener_ended(self, sink: LiveSink, listener: LiveListener, error: OSError | None = None,
+                       dropped: bool = False) -> None:
+        """Notes a listener's end, once, and says it: in full if it came while a zone plays the
+        stream, as that is heard. `error` is what writing to it raised; `dropped` says that the
+        bridge gave it up for falling behind."""
+        if listener.fetch.ended is not None:
+            return
+        now = time.monotonic()
+        sink.retransmits += listener.sample(now)
+        how, detail = diagnostics.how_ended(error, listener.peer_closed, dropped)
+        listener.fetch.ended, listener.fetch.sent, listener.fetch.how = now, listener.sent, how
+        sink.listener_ended = (now, listener.peer, listener.sent, how)
+        zone = self.settled_zone(sink)
+        if zone:
+            zone.health.endings += 1
+        if not dropped and (zone is None or how == diagnostics.BRIDGE_ENDED):
+            log.debug("%s: listener gone: %s after %d bytes, %s", sink.id, listener.peer, listener.sent, how)
+            return
+        latest = listener.samples[-1] if listener.samples else None
+        earlier = listener.samples[0] if len(listener.samples) > 1 else None
+        end = diagnostics.ConnectionEnd(
+            peer=listener.peer, how=how, error=detail, lasted=now - listener.connected, sent=listener.sent,
+            behind=listener.behind(now), queued=listener.queued, buffered=listener.buffered,
+            since_sent=now - listener.last_sent, since_encoder=now - sink.last_output, since_audio=now - sink.last_audio,
+            tcp=latest[1] if latest else None, tcp_age=now - latest[0] if latest else 0.0,
+            earlier=earlier[1] if earlier else None, window=latest[0] - earlier[0] if latest and earlier else 0.0)
+        log.warning("%s: the stream's connection from %s was %s", sink.id, listener.peer, diagnostics.describe_end(end))
+
+    def watch(self, now: float) -> None:
+        """Keeps what is told when the sound drops: looks at each connection about once a second,
+        tells how a zone's start went once it is over, and how its stream is keeping from then on."""
+        for sink in self.sinks.values():
+            for listener in sink.listeners:
+                if now - listener.sampled >= diagnostics.SAMPLE_SECONDS:
+                    sink.retransmits += listener.sample(now)
+        for zone in self.zones.values():
+            leader = self.sinks[zone.leader]
+            name = "+".join(sorted(zone.key))
+            if zone.start and zone.start.due(leader.fetches, now):
+                zone.start.reported = True
+                log.info("%s: start: %s", name, zone.start.describe(leader.fetches, now))
+                zone.health = diagnostics.Health(now)
+            if not zone.settled:
+                continue
+            health = zone.health
+            health.retransmits += leader.retransmits - (leader.retransmits if zone.counted_retransmits is None
+                                                        else zone.counted_retransmits)
+            zone.counted_retransmits = leader.retransmits
+            health.listeners(len(leader.listeners), now)
+            health.encoder(leader.last_output, now)
+            for listener in leader.listeners:
+                health.backlog = max(health.backlog, listener.behind(now))
+                health.send_gap = max(health.send_gap, listener.send_gap, now - listener.last_sent)
+            if health.due(now):
+                log.info("%s: stream health, %s", name, health.describe(now))
+                zone.health = diagnostics.Health(now)
+                for listener in leader.listeners:
+                    listener.send_gap = 0.0
 
     def describe_listeners(self, sink: LiveSink, now: float) -> str:
         """How the speakers' connections for the sink's stream are doing, for the log."""
-        per_second = self.format.bytes_per_second
         if sink.listeners:
             return "; ".join(f"{listener.peer} connected for {now - listener.connected:.0f} s, "
-                             f"{listener.queued / per_second:.1f} s behind, last took data {now - listener.last_sent:.1f} s ago"
+                             f"{listener.behind(now):.1f} s behind, last took data {now - listener.last_sent:.1f} s ago"
                              for listener in sink.listeners)
         if sink.listener_ended:
             at, peer, sent, how = sink.listener_ended
@@ -357,7 +480,8 @@ class Bridge:
     # ------------------------------------------------------------ rooms come and go
 
     def add_sink(self, room: Room) -> None:
-        sink = LiveSink(self.store.identity(room.udn, room.name), room, self.settings.run_dir, self.format)
+        sink = LiveSink(self.store.identity(room.udn, room.name), room, self.settings.run_dir, self.format,
+                        self.settings.head_start)
         loop = asyncio.get_running_loop()
         for path, handler in ((sink.fifo, self.on_audio), (sink.metadata_fifo, self.on_metadata)):
             fd = self.open_fifo(path)
@@ -499,10 +623,12 @@ class Bridge:
 
     def start_zone(self, key: frozenset[str], leader: str, force: bool) -> Zone:
         """Groups the rooms of `key` into one zone and has it play the leader's stream."""
+        began = time.monotonic()
         host = self.connect()
         sinks = [self.sinks[ident] for ident in sorted(key)]
         renderer = host.renderer(host.ensure_zone(sink.room_udn for sink in sinks))
         rooms = host.zone_config().rooms()
+        grouped = time.monotonic()
         for sink in sinks:
             room = rooms.get(sink.room_udn)
             if room and room.power_state and room.power_state != "ACTIVE":
@@ -516,10 +642,14 @@ class Bridge:
             if sink.volume is not None:
                 renderer.set_room_volume(sink.room_udn, sink.volume)
         # A zone that just gained or lost a room may still be playing the stream: leave it be then.
-        if force or renderer.current_uri() != url or renderer.state() not in PLAYING_STATES:
+        play = force or renderer.current_uri() != url or renderer.state() not in PLAYING_STATES
+        start = diagnostics.Start(began, grouped, prepared=time.monotonic(), wanted=self.sinks[leader].session_began)
+        if play:
+            start.asked = time.monotonic()
             renderer.play_stream(url, self.settings.title, self.format.protocol_info)
+            start.answered = time.monotonic()
         log.info("playing %s's stream on %s", leader, " + ".join(sink.room_name for sink in sinks))
-        return Zone(key, leader, renderer, url)
+        return Zone(key, leader, renderer, url, start)
 
     def stop_zone(self, zone: Zone) -> None:
         # Leave the speakers alone if somebody switched them to another source meanwhile.
@@ -674,6 +804,9 @@ class Bridge:
         except Exception as error:
             log.debug("couldn't read the speakers: %s", error)
             reading = None
+            zone.health.failed_polls += 1
+        polled = time.monotonic()
+        zone.health.slowest_poll = max(zone.health.slowest_poll, polled - now)
         if not current():
             return
         if reading is None or now - zone.located_at > 3:
@@ -702,7 +835,12 @@ class Bridge:
             self.let_go(zone, zone.key, "the speakers were given another source")
             return
         if state != zone.speaker_state:
-            log.debug("speakers of %s report state %s (was %s)", "+".join(sorted(zone.key)), state, zone.speaker_state)
+            # Once play is under way a change of state is news, as it may be heard.
+            log.log(logging.INFO if zone.settled else logging.DEBUG, "speakers of %s report state %s (was %s)",
+                    "+".join(sorted(zone.key)), state, zone.speaker_state)
+            zone.states.append((polled, state))
+            if state == "PLAYING" and zone.start and zone.start.playing is None:
+                zone.start.playing = polled
             if state == PAUSED_STATE and zone.speaker_state in PLAYING_STATES and not leader.paused_at:
                 log.info("%s: pause pressed on the speakers; asking the sender to pause", leader.id)
                 asyncio.ensure_future(self.remote(leader, "Pause"))
@@ -742,6 +880,7 @@ class Bridge:
                 self.log_statistics(now)
             await self.reconcile(now)
             self.archive_tick(now)
+            self.watch(now)
             for sink in [sink for sink in self.sinks.values() if sink.gone]:
                 if not any(sink.id in zone.key for zone in self.zones.values()):
                     self.remove_sink(sink)

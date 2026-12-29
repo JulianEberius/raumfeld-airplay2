@@ -7,6 +7,7 @@
     upnp       UPnP AV: playing a stream on a renderer
     shairport  shairport-sync: configuration, metadata feed, remote control
     streaming  PCM to FLAC or MP3 over HTTP
+    diagnostics  what is said when the sound drops
     store      what is kept between runs
     archive    complete tracks as tagged files, if asked for
     api        the JSON API: reading requests, wording answers

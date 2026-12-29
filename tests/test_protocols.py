@@ -236,12 +236,12 @@ class HeadStart(unittest.TestCase):
         recent = streaming.RecentStream(2.0)
         for second in range(5):
             recent.add(bytes([second]), 100.0 + second)
-        self.assertEqual(recent.since(104.5), [b"\x03", b"\x04"])
+        self.assertEqual(recent.pieces(104.5), [(103.0, b"\x03"), (104.0, b"\x04")])
 
     def test_nothing_when_the_stream_has_been_quiet(self) -> None:
         recent = streaming.RecentStream(2.0)
         recent.add(b"before the pause", 100.0)
-        self.assertEqual(recent.since(160.0), [])
+        self.assertEqual(recent.pieces(160.0), [])
 
     def test_it_starts_where_a_flac_frame_does(self) -> None:
         fmt = streaming.FORMATS["flac"]
@@ -250,8 +250,8 @@ class HeadStart(unittest.TestCase):
         frame = streaming.FLAC_FRAME_SYNC + b"frame"
         for at, data in ((1.0, b"middle of a frame"), (1.5, frame), (1.9, b"more")):
             recent.add(data, at)
-        for data in recent.since(2.0):
-            listener.offer(data, b"fLaC header")
+        for produced, data in recent.pieces(2.0):
+            listener.offer(data, b"fLaC header", produced)
         self.assertEqual(listener.queue.get_nowait(), b"fLaC header" + frame)
         self.assertEqual(listener.queue.get_nowait(), b"more")
 

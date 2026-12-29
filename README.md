@@ -71,6 +71,7 @@ OPTIONS="--max-volume 70 --format flac"
 | `--format flac\|mp3` | flac, as installed | What the speakers are sent |
 | `--host ADDRESS` | found over SSDP | The Raumfeld host's IP address |
 | `--grace SECONDS` | 60 | How long a room may be missing before its AirPlay speaker is removed |
+| `--head-start SECONDS` | 2 | How much of the stream the speakers are sent at once when they connect, as their buffer against short stalls. They play that much later than the sender. 0 to 8 |
 | `--archive DIRECTORY` | none | Where every track heard whole is archived; see [Archive](#archive). Recording is on unless switched off over the [API](#api) |
 | `--port N` | 8090 | The HTTP port: the speakers' streams, the status and the [API](#api). The bridge announces itself with it |
 | `--verbose` | off | Also log routine events |
@@ -128,6 +129,76 @@ curl http://127.0.0.1:8090/status
 ```bash
 journalctl -u raumfeld-airplay -f
 ```
+
+## When the sound drops
+
+The speakers get their sound from the Raumfeld host, which fetches the room's stream from the
+bridge over one HTTP connection. A dropout is that connection ending, stalling or being made
+anew. The bridge says so in its log, without `--verbose`:
+
+```bash
+journalctl -u raumfeld-airplay --since -1h | grep -E "connection|fetched|health|start:|report state"
+```
+
+**A connection ended during play** (a warning):
+
+```
+wohnzimmer: the stream's connection from 192.168.0.65 was closed by the host (EPIPE) after 1843 s and
+201534112 bytes; 0.0 s of the stream (0 bytes) were waiting for it, 0 bytes on their way to the socket, it
+last took data 0.09 s before; kernel 0.4 s before: 0 segments unacknowledged, 12 sent again in all (0 in the
+last 10 s), round trip 2.0 ms, last answer 0.1 s before, 0 bytes unsent in the socket, the host's window
+1048576 bytes, of the last 10 s busy 1.0 s, the host's window full 0.0 s, the socket's buffer full 0.0 s; the
+encoder last produced 0.09 s before, audio last arrived 0.02 s before. Looks like: the host ended a connection
+that was keeping up
+```
+
+- Who ended it: *closed by the host* (it closed the connection in order), *reset by the host* (it
+  refused data without closing), *given up by the kernel* (nothing came back for minutes),
+  *dropped by the bridge* (more than six seconds of the stream were waiting for it).
+- How far behind it was: what waited in the bridge, and when it last took data.
+- The kernel's statistics of the connection, read about once a second while it lives. Segments
+  unacknowledged and sent again with the last answer long ago: data is being lost on the way.
+  The host's window at 0 or full most of the time: the host isn't reading.
+- Whether the bridge had something to send: when its encoder last produced, when audio last
+  arrived from the sender.
+- `Looks like` puts that together: the host ended a connection that was keeping up; data was
+  getting lost on the way; the host had stopped taking data; the bridge had nothing to send.
+
+**The host fetched the stream anew during play** (a warning): how long after its previous
+connection ended, how that ended, and what the renderer said it was doing in between.
+
+```
+wohnzimmer: the host (192.168.0.65) fetched the stream anew during play, 0.3 s after its previous connection
+was closed by the host; the renderer was polled as PLAYING throughout
+```
+
+Neither is said at a start or a stop that the bridge asked for. A room that is given another
+source, such as Spotify, also shows as a connection closed by the host, followed by the line that
+says the bridge leaves the room alone.
+
+**A change of the renderer's state during play**, such as `speakers of wohnzimmer report state
+TRANSITIONING (was PLAYING)`: the speakers are buffering.
+
+**How a start went**, once per start: where the time between the sender beginning and the sound
+went.
+
+```
+wohnzimmer: start: set out 0.2 s after the sender began; grouping the rooms took 0.8 s; waking them and
+setting volumes 0.5 s; the speakers answered the request to play after 20.0 s; the host fetched the stream
+0.5 s after the request, made 2 connections (one closed by the host after 0.2 s and 8192 bytes), of which the
+one begun after 1.5 s stayed; the renderer reported PLAYING after 21.5 s
+```
+
+**The stream's health**, per zone: every ten minutes while it plays, and within a minute when
+something is off, which the line's end names.
+
+```
+wohnzimmer: stream health, last 600 s: 1 listener, backlog up to 0.03 s, encoder gaps up to 0.11 s, gaps
+between sends up to 0.12 s, 0 segments sent again, the host's answers took up to 0.04 s. All as it should be
+```
+
+The kernel's statistics are there on Linux only. If stalls are short and the connection
+survives them, a larger `--head-start` gives the speakers more to bridge them with.
 
 ## API
 

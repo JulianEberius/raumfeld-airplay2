@@ -11,8 +11,17 @@ from dataclasses import dataclass
 
 RATE, CHANNELS, BITS = 44100, 2, 16
 PCM_BYTES_PER_SECOND = RATE * CHANNELS * BITS // 8
-BACKLOG_SECONDS = 6   # how far a listener may fall behind before it counts as stalled
-HEAD_START = 2.0      # seconds of the stream a speaker is sent at once when it connects
+BACKLOG_SECONDS = 6   # how far a listener may fall behind before it counts as stalled, with the usual head start
+HEAD_START = 2.0      # seconds of the stream a speaker is sent at once when it connects, unless set otherwise
+# The longest head start there can be. A head start waits for its listener all at once, so it
+# has to fit into what may wait for one: at FLAC's worst, for audio it can't compress, that is this much.
+MAX_HEAD_START = 8.0
+
+
+def backlog_seconds(head_start: float) -> float:
+    """How much of the stream may wait for a listener that was given this head start: the head
+    start itself, and beyond it what a listener with the usual one is allowed."""
+    return max(float(BACKLOG_SECONDS), head_start + BACKLOG_SECONDS - HEAD_START)
 
 
 @dataclass(frozen=True)
@@ -129,7 +138,7 @@ def flac_header_length(data: bytes) -> int | None:
 class Listener:
     """One HTTP connection fetching a stream."""
 
-    def __init__(self, peer: str, fmt: Format, titles: bool = False) -> None:
+    def __init__(self, peer: str, fmt: Format, titles: bool = False, head_start: float = HEAD_START) -> None:
         self.peer = peer
         self.titles = TitleWeaver() if titles else None   # set if it asked for track titles
         self.queue: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -138,11 +147,14 @@ class Listener:
         self.started = not fmt.has_header   # whether it has been sent the stream's header, if there is one
         self.connected = time.monotonic()
         self.last_sent = self.connected     # when it last took data
-        self._limit = BACKLOG_SECONDS * fmt.bytes_per_second
+        self.send_gap = 0.0                 # the longest it took nothing, since that was last asked
+        self._limit = backlog_seconds(head_start) * fmt.bytes_per_second
+        self._waiting: deque[float] = deque()   # when each queued piece was produced
 
-    def offer(self, data: bytes, header: bytes = b"") -> bool:
+    def offer(self, data: bytes, header: bytes = b"", produced: float | None = None) -> bool:
         """Queues data for the listener. A listener that hasn't started yet waits for the stream's
         header to be known and for data that begins a frame, and is given the header first.
+        `produced` is when the encoder produced the data, if that wasn't just now.
         False if the listener has fallen too far behind to take more."""
         if not self.started:
             if not header or not data.startswith(FLAC_FRAME_SYNC):
@@ -153,12 +165,34 @@ class Listener:
             return False
         self.queued += len(data)
         self.queue.put_nowait(data)
+        self._waiting.append(time.monotonic() if produced is None else produced)
         return True
+
+    async def next(self) -> bytes | None:
+        """The next piece to send, waiting for it. None when the connection is to end."""
+        data = await self.queue.get()
+        if data is not None:
+            self.queued -= len(data)
+            if self._waiting:
+                self._waiting.popleft()
+        return data
+
+    def took(self, count: int, now: float) -> None:
+        """The listener was sent `count` bytes."""
+        self.sent += count
+        self.send_gap = max(self.send_gap, now - self.last_sent)
+        self.last_sent = now
+
+    def behind(self, now: float) -> float:
+        """How far behind the stream the listener is, in seconds: how old the oldest piece is
+        that waits for it."""
+        return max(now - self._waiting[0], 0.0) if self._waiting else 0.0
 
     def abandon(self) -> None:
         """Drops what is still waiting and ends the connection."""
         while not self.queue.empty():
             self.queue.get_nowait()
+        self._waiting.clear()
         self.queued = 0
         self.queue.put_nowait(None)
 
@@ -177,9 +211,9 @@ class RecentStream:
         while self._chunks and self._chunks[0][0] < now - self.seconds:
             self._chunks.popleft()
 
-    def since(self, now: float) -> list[bytes]:
-        """What arrived within the last few seconds, oldest first."""
-        return [data for at, data in self._chunks if at >= now - self.seconds]
+    def pieces(self, now: float) -> list[tuple[float, bytes]]:
+        """What arrived within the last few seconds, oldest first, each with when it did."""
+        return [(at, data) for at, data in self._chunks if at >= now - self.seconds]
 
     def clear(self) -> None:
         self._chunks.clear()
