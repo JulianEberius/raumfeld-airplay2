@@ -3,13 +3,16 @@
 publishing against a stand-in for the two."""
 
 import asyncio
+import gc
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from raumfeld_airplay import __version__, announce
 from raumfeld_airplay.announce import (CALL, DESTINATION, ERROR, ERROR_NAME, INTERFACE, MEMBER, PATH, REPLY_SERIAL,
                                        RETURN, SENDER, SIGNAL, SIGNATURE, Message, Service)
+from raumfeld_airplay.bridge import Bridge, Settings
 
 # On the Pi (Debian 13, Avahi 0.8) on 2026-12-29: the call that published a service, which Avahi
 # took and a Mac then found; Avahi's answer to EntryGroupNew; its report that the group is established.
@@ -87,6 +90,7 @@ class FakeBus:
         self.path = os.path.join(directory, "bus")
         self.calls: list[Message] = []
         self.connections = 0
+        self.closed = 0               # how many of them have ended
         self.refuse = ""              # the member to answer with an error
         self.after_commit: list[int] = []   # the entry group states to report after each Commit, in turn
         self.writer: asyncio.StreamWriter | None = None
@@ -128,6 +132,7 @@ class FakeBus:
         except asyncio.IncompleteReadError:
             pass
         finally:
+            self.closed += 1
             writer.close()
 
     def members(self) -> list[object]:
@@ -202,6 +207,50 @@ class Publishing(unittest.IsolatedAsyncioTestCase):
             task.cancel()
         self.assertEqual(len(logged.output), 1)
         self.assertIn("can't announce the bridge on the network", logged.output[0])
+
+
+class WhileTheBridgeRuns(unittest.IsolatedAsyncioTestCase):
+    """The announcement lasts as long as the bridge. On the Pi it was gone within seconds: the
+    bridge started the announcing as a task and held it nowhere, and Python collects a task that
+    waits for something only the task itself holds, as this one does between Avahi's signals."""
+
+    async def asyncSetUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.bus = FakeBus(directory.name)
+        self.server = await self.bus.start()
+        self.bridge = Bridge(Settings(run_dir=directory.name, state_dir=directory.name, port=0, no_search=True))
+
+    async def asyncTearDown(self) -> None:
+        self.server.close()
+
+    async def calls(self, count: int) -> None:
+        async with asyncio.timeout(5):
+            while len(self.bus.calls) < count:
+                await asyncio.sleep(0.01)
+
+    async def test_the_announcement_outlives_a_garbage_collection(self) -> None:
+        keep_announced = announce.keep_announced
+
+        def announced(service: Service) -> object:   # on the stand-in for the bus, not the system's
+            return keep_announced(service, self.bus.path)
+
+        with mock.patch.object(announce, "keep_announced", announced), \
+                mock.patch.object(self.bridge, "connect", side_effect=RuntimeError("no Raumfeld host here")), \
+                self.assertLogs("raumfeld-airplay", "INFO"):
+            running = asyncio.ensure_future(self.bridge.run())
+            await self.calls(5)                       # published: from here on it waits for what Avahi says
+            gc.collect()
+            await asyncio.sleep(0.05)
+            self.assertEqual((self.bus.connections, self.bus.closed), (1, 0), "the connection to the bus is kept")
+            self.bus.state_changed(announce.COLLISION)   # and what Avahi says is still heard
+            await self.calls(8)
+            self.assertEqual(self.bus.members()[5:], ["Reset", "AddService", "Commit"])
+            self.assertEqual([task.done() for task in self.bridge.background], [False] * 3,
+                             "announcing, looking for rooms and watching the speakers all go on")
+            running.cancel()
+            await asyncio.sleep(0.05)
+        self.assertEqual((self.bus.closed, self.bridge.background), (1, set()), "and all of it ends with the bridge")
 
 
 if __name__ == "__main__":

@@ -488,6 +488,9 @@ def save_cover(track: Track, directory: str) -> str | None:
     return path
 
 
+_finishing: set[asyncio.Future[None]] = set()   # the recordings being turned into their files
+
+
 class FileWriter:
     """Records one track with ffmpeg into a hidden file next to where it is to go. A kept
     recording is then copied into the track's file with its tags and cover, which are known
@@ -520,7 +523,11 @@ class FileWriter:
             self.pending.append(pcm)
 
     def finish(self, track: Track | None, encoding: str = ALAC) -> None:
-        asyncio.ensure_future(self._finish(track, encoding))
+        # Held until it is done: by then the recorder has let go of the writer, and the event loop
+        # holds on to no task.
+        task = asyncio.ensure_future(self._finish(track, encoding))
+        _finishing.add(task)
+        task.add_done_callback(_finishing.discard)
 
     def _remove_empty_folders(self) -> None:
         """Removes the album's and the artist's folder again if nothing is in them."""

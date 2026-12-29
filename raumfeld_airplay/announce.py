@@ -300,7 +300,8 @@ async def publish(bus: Bus, service: Service) -> None:
 
 
 async def keep_announced(service: Service, bus_path: str = SYSTEM_BUS, retry: float = RETRY_SECONDS) -> None:
-    """Announces the service for as long as this runs. A failure is logged, once, and tried again."""
+    """Announces the service for as long as this runs. A failure is logged, once, and tried again.
+    Whoever starts this as a task has to hold the task: while it waits for the bus, nothing else does."""
     failed = False
     while True:
         bus: Bus | None = None

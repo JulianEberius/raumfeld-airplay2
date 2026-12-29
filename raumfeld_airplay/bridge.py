@@ -16,6 +16,7 @@ import os
 import socket
 import time
 from collections import deque
+from collections.abc import Coroutine
 from dataclasses import dataclass
 
 from . import __version__, announce, api, archive, diagnostics, shairport, streaming
@@ -163,8 +164,17 @@ class Bridge:
         self.stats_since = time.monotonic()
         self.archiving: set[str] = set()                # tracks being archived, by any speaker
         self.open_writer: archive.OpenWriter = archive.FileWriter
+        self.background: set[asyncio.Future[object]] = set()   # what runs beside the main loop, until it is done
         # The archive's switch: there is one if there is a directory, and it is on until switched off.
         self.recording = bool(settings.archive) and self.store.recording()
+
+    def spawn(self, work: Coroutine[object, object, object]) -> None:
+        """Starts something that runs beside the rest, and holds on to it until it is done. The
+        event loop doesn't: a task that nobody holds is collected as garbage while it waits for
+        something only it holds, as the announcement was while it waited for Avahi's next signal."""
+        task = asyncio.ensure_future(work)
+        self.background.add(task)
+        task.add_done_callback(self.background.discard)
 
     # ------------------------------------------------------------ audio and metadata in
 
@@ -246,7 +256,7 @@ class Bridge:
             if (not sink.source_format and not sink.source_asked and now - sink.last_audio < 1.0
                     and now - sink.session_began > SOURCE_PATIENCE):
                 sink.source_asked = True
-                asyncio.ensure_future(self.read_source(sink))
+                self.spawn(self.read_source(sink))
 
     def feed(self, sink: LiveSink, pcm: bytes) -> None:
         """PCM on its way to the sink's listeners, through its encoder."""
@@ -303,7 +313,7 @@ class Bridge:
             if stream_of:
                 await self.serve_stream(stream_of, method, reader, writer, peer, streaming.wants_titles(request))
             elif path == "/volume" and local and sink:      # from volume-hook
-                asyncio.ensure_future(self.sender_set_volume(sink, query.get("airplay", "")))
+                self.spawn(self.sender_set_volume(sink, query.get("airplay", "")))
                 writer.write(NO_CONTENT)
             elif path == "/event" and local and sink:       # from event-hook
                 name = query.get("name", "?")
@@ -413,7 +423,7 @@ class Bridge:
         playing = any(zone.leader == sink.id for zone in self.zones.values())
         if not playing and not self.lock.locked() and sink.play_key_pressed(now):
             log.info("%s: play pressed on the speakers; asking the sender to play", sink.id)
-            asyncio.ensure_future(self.remote(sink, "Play"))
+            self.spawn(self.remote(sink, "Play"))
         for produced, chunk in sink.recent.pieces(now):
             listener.offer(chunk, sink.stream_header, produced)
         sink.listeners.add(listener)
@@ -765,7 +775,7 @@ class Bridge:
                  " + ".join(self.sinks[ident].room_name for ident in sorted(idents)))
         if set(idents) == set(zone.key):
             # Nothing of this session is heard any more: have the sender show that.
-            asyncio.ensure_future(self.remote(self.sinks[zone.leader], "Pause"))
+            self.spawn(self.remote(self.sinks[zone.leader], "Pause"))
 
     # ------------------------------------------------------------ volume and the speakers' keys
 
@@ -813,7 +823,7 @@ class Bridge:
             if sink.track_due and now >= sink.track_due or playing and not sink.track_due:
                 # As reported, and every 5 seconds while audio flows, in case a report was missed.
                 sink.track_due = now + 5.0 if playing else 0.0
-                asyncio.ensure_future(self.read_track(sink))
+                self.spawn(self.read_track(sink))
             if not playing and now - sink.last_audio < 3.0:
                 sink.recorder.idle()
 
@@ -887,7 +897,7 @@ class Bridge:
                 zone.start.playing = polled
             if state == PAUSED_STATE and zone.speaker_state in PLAYING_STATES and not leader.paused_at:
                 log.info("%s: pause pressed on the speakers; asking the sender to pause", leader.id)
-                asyncio.ensure_future(self.remote(leader, "Pause"))
+                self.spawn(self.remote(leader, "Pause"))
             zone.speaker_state = state
         zone.speakers_played = zone.speakers_played or state in PLAYING_STATES
         # Speakers that have just been told to play, as when waking from standby, report being
@@ -902,7 +912,7 @@ class Bridge:
             airplay = self.sinks[ident].speakers_report_volume(volume, now, self.settings.max_volume)
             if airplay is not None:
                 log.debug("%s: the speakers are at volume %s; telling the sender", ident, volume)
-                asyncio.ensure_future(self.remote(self.sinks[ident], "SetAirplayVolume", "d", f"{airplay:.2f}"))
+                self.spawn(self.remote(self.sinks[ident], "SetAirplayVolume", "d", f"{airplay:.2f}"))
 
     # ------------------------------------------------------------ the main loop
 
@@ -951,11 +961,15 @@ class Bridge:
         if self.settings.archive and not self.recording:
             log.info("archive: recording is switched off")
         async with server:
-            asyncio.ensure_future(announce.keep_announced(announce.bridge_service(self.settings.port)))
+            self.spawn(announce.keep_announced(announce.bridge_service(self.settings.port)))
             if self.settings.nqptp:
-                asyncio.ensure_future(self.run_nqptp())
+                self.spawn(self.run_nqptp())
             if self.settings.archive:
-                asyncio.ensure_future(self.clean_archive())
-            asyncio.ensure_future(self.discover())
-            asyncio.ensure_future(self.observe())
-            await self.supervise()
+                self.spawn(self.clean_archive())
+            self.spawn(self.discover())
+            self.spawn(self.observe())
+            try:
+                await self.supervise()
+            finally:
+                for task in list(self.background):
+                    task.cancel()
