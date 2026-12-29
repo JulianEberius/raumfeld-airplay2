@@ -17,7 +17,7 @@ import socket
 import time
 from dataclasses import dataclass
 
-from . import __version__, api, archive, shairport, streaming
+from . import __version__, announce, api, archive, shairport, streaming
 from .model import Sink, plan_zones
 from .raumfeld import HOST_PORT, RaumfeldHost, Room, discover_host
 from .store import Identity, Store
@@ -767,6 +767,7 @@ class Bridge:
         if self.settings.archive and not self.recording:
             log.info("archive: recording is switched off")
         async with server:
+            asyncio.ensure_future(announce.keep_announced(announce.bridge_service(self.settings.port)))
             if self.settings.nqptp:
                 asyncio.ensure_future(self.run_nqptp())
             if self.settings.archive:

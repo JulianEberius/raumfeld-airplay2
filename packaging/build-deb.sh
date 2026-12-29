@@ -15,7 +15,8 @@ BUILD_PACKAGES="git ca-certificates build-essential autoconf automake libtool pk
     libpopt-dev libconfig-dev libavahi-client-dev libssl-dev libglib2.0-dev
     libplist-dev libplist-utils libsodium-dev libgcrypt20-dev uuid-dev
     libavcodec-dev libavformat-dev libavutil-dev libswresample-dev"
-# What the bridge itself runs: busctl comes with systemd, the hooks use curl.
+# What the bridge itself runs: busctl comes with systemd, the hooks use curl. It announces itself
+# through avahi-daemon over dbus, speaking to both directly, so that takes no further package.
 RUN_DEPENDS="python3 (>= 3.11), ffmpeg, curl, avahi-daemon, dbus, systemd, adduser"
 
 root=$(cd "$(dirname "$0")/.." && pwd)
