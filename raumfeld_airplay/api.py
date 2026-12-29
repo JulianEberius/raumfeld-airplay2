@@ -11,7 +11,7 @@ import json
 import urllib.parse
 from dataclasses import dataclass
 
-from .archive import Recorder
+from .archive import Recorder, choose_format
 
 ROOT = "/api/v1"
 VERSION = 1
@@ -87,8 +87,11 @@ def wanted_recording(body: bytes) -> bool:
 
 
 def takes(sink_id: str, room_name: str, recorder: Recorder) -> list[dict[str, object]]:
-    """What a room's recorder holds right now: the track that plays and any known to follow."""
+    """What a room's recorder holds right now: the track that plays and any known to follow.
+    `source` is what the sender's stream was while the track's audio arrived, `format` what the
+    track would be stored as by what is known so far."""
     return [{"sink": sink_id, "room": room_name, "artist": take.track.artist, "album": take.track.album,
              "title": take.track.title, "state": take.state, "position": round(recorder.progress(take), 1),
-             "duration": round(take.track.duration, 1) if take.track.duration > 0 else None}
+             "duration": round(take.track.duration, 1) if take.track.duration > 0 else None,
+             "source": take.source or None, "format": choose_format(take.heard, recorder.preference)[0]}
             for take in recorder.takes]

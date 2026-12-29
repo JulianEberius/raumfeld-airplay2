@@ -275,6 +275,32 @@ class TheTrackThatPlays(unittest.TestCase):
         self.assertEqual(s.now_playing.text(T + 6), "")
 
 
+class WhatTheSenderSends(unittest.TestCase):
+    def test_the_description_is_kept_as_it_changes_and_dropped_when_play_ends(self) -> None:
+        s = sink()
+        self.assertEqual((s.source_format, s.stream_type), ("", ""))
+        s.sender_report("styp", "Buffered", T)
+        s.sender_report("sdsc", "AAC/48000/F24/2", T)
+        self.assertEqual((s.source_format, s.stream_type), ("AAC/48000/F24/2", "Buffered"))
+        s.sender_report("sdsc", "ALAC/44100/S16_LE/2", T + 60)     # the sender switched as it played
+        self.assertEqual(s.source_format, "ALAC/44100/S16_LE/2")
+        s.sender_report("paus", "", T + 70)
+        self.assertEqual(s.source_format, "ALAC/44100/S16_LE/2", "a pause changes nothing about it")
+        s.sender_report("pend", "", T + 80)
+        self.assertEqual((s.source_format, s.stream_type), ("", ""), "the next session may send something else")
+
+    def test_only_a_description_counts_as_one(self) -> None:
+        s = sink()
+        for said in ("AAC/48000/F24/5.1", "AAC/48000/F24/7.1", "ALAC/48000/S24_LE/2", "ALAC/96000/S32_LE/2"):
+            s.sender_report("sdsc", said, T)
+            self.assertEqual(s.source_format, said)
+        # What shairport-sync says before it has seen any audio, and for a format it doesn't know.
+        for said in ("SSRC_NONE", "<unknown ssrc> (0x1234)", ""):
+            s.sender_report("sdsc", "AAC/48000/F24/2", T)
+            s.sender_report("sdsc", said, T)
+            self.assertEqual(s.source_format, "", said)
+
+
 class RoomsComeAndGo(unittest.TestCase):
     def test_room_is_given_a_grace_period(self) -> None:
         s = sink()

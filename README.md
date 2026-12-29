@@ -73,6 +73,7 @@ OPTIONS="--max-volume 70 --format flac"
 | `--grace SECONDS` | 60 | How long a room may be missing before its AirPlay speaker is removed |
 | `--head-start SECONDS` | 2 | How much of the stream the speakers are sent at once when they connect, as their buffer against short stalls. They play that much later than the sender. 0 to 8 |
 | `--archive DIRECTORY` | none | Where every track heard whole is archived; see [Archive](#archive). Recording is on unless switched off over the [API](#api) |
+| `--archive-format auto\|alac\|aac` | auto | What archived tracks are stored as: by what the sender sent, or always the one; see [What is stored](#what-is-stored) |
 | `--port N` | 8090 | The HTTP port: the speakers' streams, the status and the [API](#api). The bridge announces itself with it |
 | `--verbose` | off | Also log routine events |
 
@@ -92,9 +93,9 @@ heard from start to end is written to
 DIRECTORY/Artist/Album/NN Title.m4a
 ```
 
-as Apple Lossless (ALAC), which the Music app on a Mac or an iPhone plays, tagged with title,
-artist, album, track number, genre and composer, with the cover embedded and saved next to it
-as `cover.jpg`. Tracks already in the archive, as M4A (also protected M4P from old iTunes
+which the Music app on a Mac or an iPhone plays, tagged with title, artist, album, track
+number, genre and composer, with the cover embedded and saved next to it as `cover.jpg`.
+Tracks already in the archive, as M4A (also protected M4P from old iTunes
 purchases), FLAC, MP3, Opus, Ogg, AIFF or WAV, are skipped. The layout is the one
 the Music app and iTunes use for their folders, so the archive can share a folder with a library
 exported from them. Tracks that were skipped, seeked in or only partly heard are not kept;
@@ -116,9 +117,34 @@ now-playing record says when the current track started and how long it is. Measu
 speakers, that start fell into the silence between tracks every time. On gapless albums a cut
 can be off by up to half a second.
 
-The files hold exactly the audio that arrived, without a further loss. For a streaming service
-that is its compressed stream, decoded, so they are not lossless copies of the original
-recording. Keeping copies of tracks from a subscription service may be against its terms.
+### What is stored
+
+The file follows what the sender sent. An AirPlay sender sends either Apple Lossless (ALAC) or
+AAC, which is lossy, and with AirPlay 2 it can switch between the two while it plays. The bridge
+is told which, per stretch of audio, and decides for each track when it is kept:
+
+| What arrived while the track played | Stored as |
+|---|---|
+| Lossless (ALAC) throughout | Apple Lossless |
+| AAC, for all of it or for more than two seconds of it | AAC, 256 kbit/s |
+| Not said | Apple Lossless |
+
+Audio that was AAC on its way has lost what AAC drops; a lossless file of it would only be
+larger. Stored as AAC it goes through the codec a second time, which is one more lossy
+generation, and takes about a third of the space. Both are `.m4a` files with the same tags.
+`--archive-format alac` or `aac` stores everything as the one or the other; the default is
+`auto`. A sender may send AAC even for music it has in lossless: the Music app on a Mac did
+when it was looked at. The log says for each track what it was, as does the [API](#api):
+
+```
+archiving Pink Floyd - Wish You Were Here - Welcome to the Machine as AAC: the sender's stream was AAC/48000/F24/2
+```
+
+Lossless here means that no codec took anything away after the sender's. It does not mean the
+sender's samples bit for bit: the bridge takes the audio from shairport-sync at 44.1 kHz and
+16 bits, so a stream of 48 kHz or 24 bits is converted before it is recorded. And for a
+streaming service, what the sender has is that service's stream, not the original recording.
+Keeping copies of tracks from a subscription service may be against its terms.
 
 ## Looking at it
 
@@ -218,13 +244,17 @@ curl http://pi.local:8090/api/v1/recording
 ```json
 {"available": true, "enabled": true, "directory": "/srv/music-archive", "takes": [
   {"sink": "wohnzimmer", "room": "Wohnzimmer", "artist": "Pink Floyd", "album": "Wish You Were Here",
-   "title": "Shine On You Crazy Diamond (Pts. 1-5)", "state": "recording", "position": 211.5, "duration": 811.0}]}
+   "title": "Shine On You Crazy Diamond (Pts. 1-5)", "state": "recording", "position": 211.5, "duration": 811.0,
+   "source": "AAC/48000/F24/2", "format": "aac"}]}
 ```
 
 `available` says whether the bridge runs with `--archive`, `directory` is where that points. A
 take is a track as a room plays it: `recording`; `skipped`, as it is in the archive already or
 another room is recording it; `missed`, as its beginning wasn't heard or it was seeked in; or
-`waiting` for its audio. `position` is how far into the track it is, in seconds.
+`waiting` for its audio. `position` is how far into the track it is, in seconds. `source` is
+what the sender's stream was while the track's audio arrived, as shairport-sync describes it
+(codec/rate/sample format/channels; several if it switched, `null` if it didn't say), and
+`format` what the track will be stored as by what is known so far: `alac` or `aac`.
 
 ```bash
 curl -X PUT -d '{"enabled": false}' http://pi.local:8090/api/v1/recording
@@ -238,13 +268,16 @@ curl http://pi.local:8090/api/v1/status
 {"version": "1.2.0", "api": 1, "rooms": [
   {"id": "wohnzimmer", "room": "Wohnzimmer", "port": 7001, "session_open": true, "playing": true,
    "sender": "192.168.0.56", "volume": 61, "yielded": false, "listeners": 1,
+   "source_format": "AAC/48000/F24/2", "stream_type": "Buffered",
    "track": {"artist": "Pink Floyd", "album": "Wish You Were Here", "title": "Shine On You Crazy Diamond (Pts. 1-5)"}}],
  "zones": [{"rooms": ["wohnzimmer"], "leader": "wohnzimmer"}]}
 ```
 
 `port` is the room's AirPlay port, `sender` the address of the device playing to it, `volume`
 is on Raumfeld's scale of 0 to 100, and `yielded` says that the room was given another source
-and is left alone. `sender`, `volume` and `track` are `null` while not known.
+and is left alone. `source_format` is what the sender sends now and `stream_type` how
+(`Buffered` or `Realtime` with AirPlay 2, `Classic` with the first AirPlay). `sender`, `volume`,
+`track` and these two are `null` while not known.
 
 Errors are answered as `{"error": "..."}`: 400 for a request that isn't understood, 405 for a
 method a path doesn't take, 409 when recording is switched on a bridge that runs without

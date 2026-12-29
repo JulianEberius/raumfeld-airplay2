@@ -29,6 +29,7 @@ log = logging.getLogger("raumfeld-airplay")
 
 LOCAL_ADDRESSES = ("127.0.0.1", "::1")
 SPEAKERS_SETTLE = 10.0   # how long speakers told to play may report being stopped before they start
+SOURCE_PATIENCE = 2.0    # how long into a session the metadata feed is given to say what the sender sends
 NO_CONTENT = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
 NOT_FOUND = b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
 
@@ -54,6 +55,7 @@ class Settings:
     format: str = "mp3"             # what the speakers are sent: one of streaming.FORMATS
     head_start: float = streaming.HEAD_START   # seconds of the stream a speaker is sent at once when it connects
     archive: str = ""               # where complete tracks are archived as files; no archive if empty
+    archive_format: str = "auto"    # what they are stored as: one of archive.ARCHIVE_FORMATS
 
 
 class LiveListener(Listener):
@@ -115,6 +117,7 @@ class LiveSink(Sink):
         self.stats = {"bytes": 0, "peak": 0}
         self.recorder: archive.Recorder | None = None   # while the bridge archives what plays
         self.track_due = 0.0        # when to read the sender's now-playing record next (monotonic); 0: no need
+        self.source_asked = False   # shairport-sync was asked what the sender sends, as the feed hadn't said
 
 
 class Zone:
@@ -189,6 +192,7 @@ class Bridge:
                 sink.stats["peak"] = max(sink.stats["peak"], max(samples), -min(samples))
         self.feed(sink, data)
         if sink.recorder:
+            sink.recorder.source = sink.source_format
             sink.recorder.audio(data, time.time())
 
     def on_metadata(self, fd: int, sink: LiveSink) -> None:
@@ -198,13 +202,51 @@ class Bridge:
             return
         for code, value in sink.metadata.feed(data):
             log.debug("%s: sender reports %s %s", sink.id, shairport.REPORTS[code], value[:60])
-            sink.sender_report(code, value, time.monotonic())
+            self.sender_report(sink, code, value)
+            if code in ("pbeg", "pend"):
+                sink.source_asked = False
             if sink.recorder:
                 if code == "pend":
                     sink.recorder.stop()
                 elif code in ("minm", "pbeg", "pres"):
                     # The sender has a new now-playing record, with the timing the archive cuts by.
                     sink.track_due = time.monotonic() + 0.3
+
+    def sender_report(self, sink: LiveSink, code: str, value: str) -> None:
+        """Passes an item of the metadata feed on to the sink, and says it when the sender's stream
+        turns out to be something else than before: the archive goes by it."""
+        before = sink.source_format
+        sink.sender_report(code, value, time.monotonic())
+        if sink.source_format and sink.source_format != before:
+            log.info("%s: the sender's stream is %s%s", sink.id, sink.source_format,
+                     f" ({sink.stream_type})" if sink.stream_type else "")
+
+    async def read_source(self, sink: LiveSink) -> None:
+        """Asks the sink's shairport-sync what its sender sends, for when the metadata feed hasn't
+        said: it says so as a session begins, which may have been before the bridge listened."""
+        answers: list[str] = []
+        for interface, name in (shairport.STREAM_TYPE, shairport.SOURCE_FORMAT):
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *shairport.property_command(sink.id, interface, name),
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                output, _ = await asyncio.wait_for(process.communicate(), timeout=5)
+            except (OSError, asyncio.TimeoutError) as error:
+                log.debug("%s: can't read %s: %s", sink.id, name, error)
+                return
+            answers.append(shairport.parse_text_property(output))
+        if not sink.source_format:   # the feed still hasn't said
+            for code, value in zip(("styp", "sdsc"), answers):
+                self.sender_report(sink, code, value)
+
+    def ask_sources(self, now: float) -> None:
+        """Asks shairport-sync, once per session, for each sink that plays without the feed having
+        said what."""
+        for sink in self.sinks.values():
+            if (not sink.source_format and not sink.source_asked and now - sink.last_audio < 1.0
+                    and now - sink.session_began > SOURCE_PATIENCE):
+                sink.source_asked = True
+                asyncio.ensure_future(self.read_source(sink))
 
     def feed(self, sink: LiveSink, pcm: bytes) -> None:
         """PCM on its way to the sink's listeners, through its encoder."""
@@ -324,6 +366,7 @@ class Bridge:
                 "id": sink.id, "room": sink.room_name, "port": sink.port, "session_open": sink.session_open,
                 "playing": now - sink.last_audio < 1.0, "sender": sink.client, "volume": sink.volume,
                 "track": {"artist": artist, "album": album, "title": title} if artist or title else None,
+                "source_format": sink.source_format or None, "stream_type": sink.stream_type or None,
                 "yielded": sink.yielded, "listeners": len(sink.listeners)})
         zones = [{"rooms": sorted(zone.key), "leader": zone.leader} for zone in self.zones.values()]
         return {"version": __version__, "api": api.VERSION, "rooms": rooms, "zones": zones}
@@ -345,7 +388,8 @@ class Bridge:
         log.info("archive: recording switched %s", "on" if enabled else "off")
 
     def new_recorder(self) -> archive.Recorder:
-        return archive.Recorder(self.settings.archive, self.open_writer, self.archiving)
+        return archive.Recorder(self.settings.archive, self.open_writer, self.archiving,
+                                preference=self.settings.archive_format)
 
     async def serve_stream(self, sink: LiveSink, method: str, reader: asyncio.StreamReader,
                            writer: asyncio.StreamWriter, peer: str, titles: bool) -> None:
@@ -880,6 +924,7 @@ class Bridge:
                 self.log_statistics(now)
             await self.reconcile(now)
             self.archive_tick(now)
+            self.ask_sources(now)
             self.watch(now)
             for sink in [sink for sink in self.sinks.values() if sink.gone]:
                 if not any(sink.id in zone.key for zone in self.zones.values()):

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """A private archive of what plays: every track heard from start to end is written to its own
-ALAC file, tagged and with its cover, as BASE/artist/album/NN title.m4a. Tracks that are in
-the archive already, in any common format, are skipped.
+file, tagged and with its cover, as BASE/artist/album/NN title.m4a. Tracks that are in the
+archive already, in any common format, are skipped.
 
 AirPlay doesn't mark in the audio where a track begins. The sender's now-playing record says
 when the current track started on its clock (the record's timestamp minus the elapsed time)
@@ -13,11 +13,16 @@ next track's start.
 A track is kept only if it was heard whole: from its first two seconds to its last two, with
 no seek in between. Pausing is fine. Skipped and seeked tracks are thrown away.
 
-ALAC (Apple Lossless) because it adds no loss of its own, so the file holds exactly the samples
-that arrived, and because the Music app on a Mac or an iPhone takes it, which it doesn't FLAC.
-The samples are the sender's stream decoded, which for a streaming service is usually lossy, so
-the file is not lossless relative to the original recording. While a track plays it is recorded
-to a hidden FLAC file, which stays readable when cut off; it becomes ALAC when it is kept.
+What a track is stored as follows what the sender sent, which shairport-sync tells: its stream
+is ALAC or AAC, and with AirPlay 2 it can switch between them as it plays. Audio that arrived
+lossless is stored as ALAC (Apple Lossless), which adds no loss of its own and which the Music
+app on a Mac or an iPhone takes, as it doesn't FLAC. Audio that arrived as AAC is stored as
+AAC: a lossless file of it would be three times the size and hold nothing more. While a track
+plays it is recorded to a hidden FLAC file, which stays readable when cut off; by the time it
+is kept, all that the sender sent for it is known, and it becomes the one or the other.
+
+The samples recorded are the sender's stream decoded and brought to the pipe's 44.1 kHz and
+16 bits, so lossless here means no further codec loss, not the sender's samples bit for bit.
 """
 
 from __future__ import annotations
@@ -28,17 +33,29 @@ import logging
 import os
 import re
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Protocol
 
+from . import shairport
 from .shairport import PIPE_AHEAD
 from .streaming import CHANNELS, PCM_BYTES_PER_SECOND, RATE
 
 log = logging.getLogger("raumfeld-airplay")
 
 EXTENSION = ".m4a"
+# What a kept track is stored as, in that container: as lossless as it arrived, and no more.
+ALAC, AAC = "alac", "aac"
+FORMAT_NAMES = {ALAC: "Apple Lossless", AAC: "AAC"}
+ARCHIVE_FORMATS = ("auto", ALAC, AAC)   # the choices of --archive-format; auto: by what the sender sent
+AAC_BITRATE = "256k"
+# The codecs in shairport-sync's descriptions of what a sender sends, such as "AAC/48000/F24/2".
+LOSSY_CODECS = ("AAC",)
+LOSSLESS_CODECS = ("ALAC",)
+# Seconds of lossy audio a take may hold and still count as lossless: shairport-sync says that the
+# sender switched when it begins to decode the new format, a moment before that audio arrives.
+FORMAT_TOLERANCE = 2.0
 RECORDING = ".flac"   # what a track is recorded as while it plays
 RECORDING_EXTENSIONS = (".flac", ".m4a")   # of hidden files left over: .flac.part, .m4a.tagged; .m4a.part: older
 # A track in any of these formats counts as archived already.
@@ -122,6 +139,30 @@ def parse_now_playing(data: bytes | str) -> Track | None:
                  playing=not isinstance(rate, (int, float)) or rate > 0, cover=cover_path)
 
 
+# ---------------------------------------------------------------- what tracks are stored as
+
+def lossy(description: str) -> bool | None:
+    """Whether a description of the sender's stream names a lossy codec; None if it names none that is known."""
+    codec = description.partition("/")[0].upper()
+    return True if codec in LOSSY_CODECS else False if codec in LOSSLESS_CODECS else None
+
+
+def choose_format(heard: Mapping[str, int], preference: str = "auto") -> tuple[str, str]:
+    """What a take is stored as, and why. `heard` is how many bytes of its audio arrived under each
+    description of the sender's stream, "" for none. Audio that was lossy on its way gains nothing
+    from a lossless file; where the sender didn't say, the file is lossless, which is never wrong."""
+    if preference in (ALAC, AAC):
+        return preference, "as set with --archive-format"
+    lossy_ones = [description for description in heard if lossy(description)]
+    others = [description for description in heard if description and description not in lossy_ones]
+    if sum(heard[description] for description in lossy_ones) > FORMAT_TOLERANCE * PCM_BYTES_PER_SECOND:
+        return AAC, (f"the sender's stream was {' and '.join(lossy_ones)}"
+                     + (f", besides {' and '.join(others)}" if others else ""))
+    if others:
+        return ALAC, f"the sender's stream was {' and '.join(others)}"
+    return ALAC, "the sender didn't say what its stream was"
+
+
 # ---------------------------------------------------------------- where tracks go
 
 _UNSAFE = re.compile(r'[\x00-\x1f:*?"<>|]')
@@ -153,12 +194,13 @@ def encoder_command(output: str) -> list[str]:
             "-c:a", "flac", "-compression_level", "8", "-f", "flac", output]
 
 
-def tagging_command(source: str, track: Track, cover: str | None, output: str) -> list[str]:
-    """ffmpeg turning the recorded audio into the track's ALAC file, with its tags and cover."""
+def tagging_command(source: str, track: Track, cover: str | None, output: str, encoding: str = ALAC) -> list[str]:
+    """ffmpeg turning the recorded audio into the track's file, as Apple Lossless or as AAC, with
+    its tags and cover."""
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source]
     if cover:
         command += ["-i", cover]
-    command += ["-map", "0:a", "-c:a", "alac"]
+    command += ["-map", "0:a", "-c:a", *(("aac", "-b:a", AAC_BITRATE) if encoding == AAC else ("alac",))]
     if cover:
         command += ["-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"]
     tags = {"title": track.title, "artist": track.artist, "album": track.album, "genre": track.genre,
@@ -176,8 +218,9 @@ class Writer(Protocol):
 
     def write(self, pcm: bytes) -> None: ...
 
-    def finish(self, track: Track | None) -> None:
-        """Ends the recording: keeps it as `track`, as the latest record describes it, or drops it if None."""
+    def finish(self, track: Track | None, encoding: str = ALAC) -> None:
+        """Ends the recording: keeps it as `track`, as the latest record describes it and stored
+        as `encoding`, or drops it if None."""
 
 
 OpenWriter = Callable[[str], Writer]   # given the track's stem
@@ -193,6 +236,13 @@ class Take:
     stem: str = ""
     first: float = 0.0       # how far into the track the recording begins, seconds
     recorded: int = 0        # bytes
+    # How many bytes of its audio arrived under each description of the sender's stream, "" for none.
+    heard: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def source(self) -> str:
+        """What the sender's stream was while the track's audio arrived."""
+        return ", ".join(description for description in self.heard if description)
 
     @property
     def position(self) -> float:
@@ -214,6 +264,8 @@ class Recorder:
     last_record: tuple[str, float, float] | None = None
     last_owner: tuple[str, float] | None = None   # the track the latest audio was for, and its start then
     lead: float = AUDIO_LEAD            # how much earlier than it plays audio arrives
+    preference: str = "auto"            # what kept tracks are stored as: one of ARCHIVE_FORMATS
+    source: str = ""                    # the sender's stream as shairport-sync describes it now, if it has
 
     # --- what the sender says
 
@@ -347,6 +399,7 @@ class Recorder:
                 self._finish(self.takes.pop(index))
 
     def _feed(self, take: Take, at: float, pcm: bytes) -> None:
+        take.heard[self.source] = take.heard.get(self.source, 0) + len(pcm)
         if take.state == "waiting":
             into = at - take.track.start
             if into > START_TOLERANCE:
@@ -367,9 +420,10 @@ class Recorder:
         if take.state == "recording":
             if take.position >= take.track.duration - END_TOLERANCE:
                 assert take.writer
-                take.writer.finish(take.track)
+                encoding, why = choose_format(take.heard, self.preference)
+                take.writer.finish(take.track, encoding)
                 self.busy.discard(take.stem)
-                log.info("archiving %s", describe(take.track))
+                log.info("archiving %s as %s: %s", describe(take.track), FORMAT_NAMES[encoding], why)
             else:
                 log.info("not archiving %s: heard %.0f of %.0f seconds", describe(take.track),
                          take.position - take.first, take.track.duration)
@@ -465,8 +519,8 @@ class FileWriter:
         elif not self.started.done():
             self.pending.append(pcm)
 
-    def finish(self, track: Track | None) -> None:
-        asyncio.ensure_future(self._finish(track))
+    def finish(self, track: Track | None, encoding: str = ALAC) -> None:
+        asyncio.ensure_future(self._finish(track, encoding))
 
     def _remove_empty_folders(self) -> None:
         """Removes the album's and the artist's folder again if nothing is in them."""
@@ -478,7 +532,7 @@ class FileWriter:
                 return
             directory = os.path.dirname(directory)
 
-    async def _finish(self, track: Track | None) -> None:
+    async def _finish(self, track: Track | None, encoding: str) -> None:
         try:
             await self.started
             assert self.process and self.process.stdin
@@ -493,7 +547,7 @@ class FileWriter:
                 return
             cover = save_cover(track, self.directory)
             tagging = await asyncio.create_subprocess_exec(
-                *tagging_command(self.recording, track, cover, self.tagged),
+                *tagging_command(self.recording, track, cover, self.tagged, encoding),
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
             _, errors = await tagging.communicate()
             if tagging.returncode:
@@ -528,5 +582,4 @@ def remove_leftovers(base: str) -> int:
 
 def now_playing_command(tag: str) -> list[str]:
     """busctl reading the now-playing record of the shairport-sync instance `tag`."""
-    return ["busctl", "--system", "--json=short", "get-property", f"org.gnome.ShairportSync.{tag}",
-            "/org/gnome/ShairportSync", "org.gnome.ShairportSync.Client", "NowPlayingInformation"]
+    return shairport.property_command(tag, "org.gnome.ShairportSync.Client", "NowPlayingInformation")

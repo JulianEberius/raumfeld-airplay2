@@ -179,6 +179,31 @@ class Shairport(unittest.TestCase):
         data = self.item("clip", "192.168.0.56") + self.item("pbeg") + self.item("mdst") + self.item("paus")
         self.assertEqual(feed.feed(data), [("clip", "192.168.0.56"), ("pbeg", ""), ("paus", "")])
 
+    def test_what_the_sender_sends_is_in_the_feed(self) -> None:
+        """shairport-sync 5.6.3 sends the stream's type and then its description as a play begins
+        (send_ssnc_stream_description in player.c), and the description again whenever it sets up
+        decoding for another format. The values are those its D-Bus properties had on the Pi on
+        2026-12-29 with the Music app on a Mac as the sender."""
+        feed = shairport.MetadataFeed()
+        data = self.item("styp", "Buffered") + self.item("sdsc", "AAC/48000/F24/2") + self.item("pbeg")
+        self.assertEqual(feed.feed(data), [("styp", "Buffered"), ("sdsc", "AAC/48000/F24/2"), ("pbeg", "")])
+        self.assertEqual(self.item("sdsc", "AAC/48000/F24/2"),
+                         b'<item><type>73736e63</type><code>73647363</code><length>15</length>\n'
+                         b'<data encoding="base64">\nQUFDLzQ4MDAwL0YyNC8y</data></item>\n')
+
+    def test_a_property_read_over_d_bus(self) -> None:
+        self.assertEqual(shairport.property_command("wohnzimmer", *shairport.SOURCE_FORMAT),
+                         ["busctl", "--system", "--json=short", "get-property", "org.gnome.ShairportSync.wohnzimmer",
+                          "/org/gnome/ShairportSync", "org.gnome.ShairportSync", "SourceFormat"])
+        self.assertEqual(shairport.property_command("wohnzimmer", *shairport.STREAM_TYPE)[-2:],
+                         ["org.gnome.ShairportSync.RemoteControl", "StreamType"])
+        # As busctl printed them on the Pi on 2026-12-29: for the room that played, and for the idle one.
+        self.assertEqual(shairport.parse_text_property(b'{"type":"s","data":"Buffered"}\n'), "Buffered")
+        self.assertEqual(shairport.parse_text_property(b'{"type":"s","data":"AAC/48000/F24/2"}\n'), "AAC/48000/F24/2")
+        self.assertEqual(shairport.parse_text_property(b'{"type":"s","data":""}\n'), "")
+        for other in (b"", b"Failed to get property StreamType: Unit not found", b'{"type":"b","data":true}', b"[1]"):
+            self.assertEqual(shairport.parse_text_property(other), "", other)
+
     def test_metadata_arrives_in_pieces(self) -> None:
         feed = shairport.MetadataFeed()
         first, second = self.item("snam", "Julians MacBook Pro"), self.item("pres")

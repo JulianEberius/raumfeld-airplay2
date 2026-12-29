@@ -12,17 +12,22 @@ for the sender over D-Bus.
 from __future__ import annotations
 
 import base64
+import json
 import re
 
 DBUS_PREFIX = "org.gnome.ShairportSync"
 DBUS_PATH = "/org/gnome/ShairportSync"
 DBUS_REMOTE = "org.gnome.ShairportSync.RemoteControl"
+# Where an instance says what its sender sends, as it also does in the metadata feed.
+SOURCE_FORMAT = (DBUS_PREFIX, "SourceFormat")     # such as "AAC/48000/F24/2"
+STREAM_TYPE = (DBUS_REMOTE, "StreamType")         # "Classic", "Realtime" or "Buffered"
 
 # The metadata feed's items the bridge acts on, by their four-letter codes.
 SENDER_ADDRESS = "clip"
 REPORTS = {"pbeg": "play begins", "pres": "resume", "paus": "pause", "pend": "play ends",
            "pfls": "flush", "snam": "name", SENDER_ADDRESS: "address",
-           "minm": "title", "asar": "artist", "asal": "album"}
+           "minm": "title", "asar": "artist", "asal": "album",
+           "sdsc": "source format", "styp": "stream type"}
 
 _ITEM = re.compile(rb'<item><type>([0-9a-f]{8})</type><code>([0-9a-f]{8})</code><length>\d+</length>'
                    rb'(?:\s*<data encoding="base64">\s*([^<]*)</data>)?\s*</item>')
@@ -104,6 +109,22 @@ class MetadataFeed:
 def nqptp_ports_taken(output: str) -> bool:
     """Whether what nqptp printed as it gave up says that its ports are in use: by another nqptp."""
     return "unable to listen on port" in output and "98" in output   # 98: address already in use
+
+
+def property_command(tag: str, interface: str, name: str) -> list[str]:
+    """busctl reading a D-Bus property of the instance `tag`, as JSON."""
+    return ["busctl", "--system", "--json=short", "get-property", f"{DBUS_PREFIX}.{tag}", DBUS_PATH, interface, name]
+
+
+def parse_text_property(output: bytes | str) -> str:
+    """The text in what busctl printed for a property that is one, such as {"type":"s","data":"Buffered"}.
+    Empty for anything else."""
+    try:
+        value = json.loads(output)
+    except ValueError:
+        return ""
+    data = value.get("data") if isinstance(value, dict) else None
+    return data if isinstance(data, str) else ""
 
 
 def remote_command(tag: str, method: str, *arguments: str) -> list[str]:

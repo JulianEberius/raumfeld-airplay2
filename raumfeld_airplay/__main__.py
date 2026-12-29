@@ -9,7 +9,7 @@ import dataclasses
 import logging
 import os
 
-from . import __version__, streaming
+from . import __version__, archive, streaming
 from .bridge import Bridge, Settings
 
 
@@ -65,6 +65,9 @@ def parse(arguments: list[str] | None = None) -> tuple[Settings, bool]:
     add("--archive", default=defaults.archive, metavar="DIRECTORY",
         help="archive every track heard whole as DIRECTORY/artist/album/NN title.m4a, skipping those there already; "
              "recording can then be switched off and on over the API")
+    add("--archive-format", default=defaults.archive_format, choices=archive.ARCHIVE_FORMATS,
+        help="what archived tracks are stored as: Apple Lossless, AAC, or (auto) by what the sender sent: "
+             "AAC if that was lossy, Apple Lossless otherwise")
     parser.add_argument("--version", action="version", version=__version__)
     add("--verbose", action="store_true",
         help="also log routine events: sender reports, volume steps, listeners, audio statistics")

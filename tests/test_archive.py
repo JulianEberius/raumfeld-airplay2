@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Cutting the audio into tracks, as scenarios on a simulated clock."""
 
+import contextlib
+import io
 import json
 import unittest
 
 from raumfeld_airplay import archive
+from raumfeld_airplay.__main__ import parse
 from raumfeld_airplay.archive import Recorder, Track
 from raumfeld_airplay.streaming import PCM_BYTES_PER_SECOND
 
@@ -16,13 +19,15 @@ class FakeWriter:
     def __init__(self, stem: str) -> None:
         self.stem, self.data, self.finished = stem, bytearray(), False
         self.kept: Track | None = None
+        self.encoding = ""
 
     def write(self, pcm: bytes) -> None:
         assert not self.finished
         self.data += pcm
 
-    def finish(self, track: Track | None) -> None:
+    def finish(self, track: Track | None, encoding: str = archive.ALAC) -> None:
         self.finished, self.kept = True, track
+        self.encoding = encoding if track else ""
 
     @property
     def seconds(self) -> float:
@@ -56,6 +61,10 @@ class Scenario:
 
     def kept(self) -> dict[str, float]:
         return {w.kept.title: round(w.seconds, 1) for w in self.writers if w.kept is not None}
+
+    def stored(self) -> dict[str, str]:
+        """What each kept track is stored as."""
+        return {w.kept.title: w.encoding for w in self.writers if w.kept is not None}
 
 
 class CuttingTracks(unittest.TestCase):
@@ -166,6 +175,103 @@ class CuttingTracks(unittest.TestCase):
         self.assertTrue(s.writers[0].finished)
 
 
+ALAC_44, ALAC_48, AAC_48 = "ALAC/44100/S16_LE/2", "ALAC/48000/S24_LE/2", "AAC/48000/F24/2"
+SECOND = PCM_BYTES_PER_SECOND
+
+
+class WhatATrackIsStoredAs(unittest.TestCase):
+    """The file follows what the sender sent, in shairport-sync's descriptions of it."""
+
+    def test_lossless_in_lossless_out_and_lossy_as_aac(self) -> None:
+        self.assertEqual(archive.choose_format({ALAC_44: 200 * SECOND}),
+                         ("alac", "the sender's stream was ALAC/44100/S16_LE/2"))
+        self.assertEqual(archive.choose_format({AAC_48: 200 * SECOND}), ("aac", "the sender's stream was AAC/48000/F24/2"))
+        self.assertEqual(archive.choose_format({"AAC/48000/F24/5.1": 200 * SECOND})[0], "aac")
+
+    def test_a_track_that_was_lossy_for_a_part_is_lossy(self) -> None:
+        self.assertEqual(archive.choose_format({ALAC_48: 150 * SECOND, AAC_48: 50 * SECOND}),
+                         ("aac", "the sender's stream was AAC/48000/F24/2, besides ALAC/48000/S24_LE/2"))
+        self.assertEqual(archive.choose_format({AAC_48: 3 * SECOND, ALAC_44: 197 * SECOND})[0], "aac")
+        self.assertEqual(archive.choose_format({"AAC/44100/F24/2": 2 * SECOND, AAC_48: 1 * SECOND, ALAC_44: 197 * SECOND}),
+                         ("aac", "the sender's stream was AAC/44100/F24/2 and AAC/48000/F24/2, besides ALAC/44100/S16_LE/2"))
+
+    def test_word_of_a_switch_that_comes_a_moment_early_does_not_make_a_lossless_track_lossy(self) -> None:
+        # shairport-sync says "AAC" when it begins to decode it, while the last of the lossless track still arrives.
+        self.assertEqual(archive.choose_format({ALAC_44: 199 * SECOND, AAC_48: 1 * SECOND}),
+                         ("alac", "the sender's stream was ALAC/44100/S16_LE/2"))
+        self.assertEqual(archive.choose_format({ALAC_44: 198 * SECOND, AAC_48: 2 * SECOND})[0], "alac")
+        self.assertEqual(archive.choose_format({ALAC_44: 198 * SECOND, AAC_48: 2 * SECOND + 4})[0], "aac")
+
+    def test_what_is_not_known_to_be_lossy_is_kept_lossless(self) -> None:
+        self.assertEqual(archive.choose_format({"": 200 * SECOND}), ("alac", "the sender didn't say what its stream was"))
+        self.assertEqual(archive.choose_format({}), ("alac", "the sender didn't say what its stream was"))
+        self.assertEqual(archive.choose_format({"": 5 * SECOND, ALAC_44: 195 * SECOND}),
+                         ("alac", "the sender's stream was ALAC/44100/S16_LE/2"))
+        self.assertEqual(archive.choose_format({"": 5 * SECOND, AAC_48: 195 * SECOND})[0], "aac")
+        self.assertEqual(archive.choose_format({"OPUS/48000/F24/2": 200 * SECOND}),
+                         ("alac", "the sender's stream was OPUS/48000/F24/2"))
+        self.assertEqual((archive.lossy("aac/44100/F24/2"), archive.lossy(ALAC_48), archive.lossy("PCM/44100/S16_LE/2"),
+                          archive.lossy("")), (True, False, None, None))
+
+    def test_a_format_that_is_set_is_used_whatever_was_sent(self) -> None:
+        self.assertEqual(archive.choose_format({AAC_48: 200 * SECOND}, "alac"), ("alac", "as set with --archive-format"))
+        self.assertEqual(archive.choose_format({ALAC_44: 200 * SECOND}, "aac"), ("aac", "as set with --archive-format"))
+        self.assertEqual(archive.choose_format({}, "aac")[0], "aac")
+
+    def test_each_track_goes_by_what_was_sent_while_it_played(self) -> None:
+        s = Scenario()
+        s.recorder.source = ALAC_44
+        s.recorder.record(track("Intro", T, 30))
+        s.play(30)
+        s.recorder.record(track("Ting", T + 30, 40, number=2))
+        s.play(15)
+        s.recorder.source = AAC_48                  # the sender switches in the middle of the second track
+        s.play(25)
+        s.recorder.record(track("Outro", T + 70, 20, number=3))
+        with self.assertLogs("raumfeld-airplay", "INFO") as logged:
+            s.play(20.5)
+        self.assertEqual(s.stored(), {"Intro": "alac", "Ting": "aac", "Outro": "aac"})
+        self.assertEqual(logged.output, [
+            "INFO:raumfeld-airplay:archiving Ezra Collective - Dance, No One's Watching - Outro as AAC: "
+            "the sender's stream was AAC/48000/F24/2"])
+
+    def test_a_switch_right_at_a_track_s_end_leaves_that_track_as_it_was(self) -> None:
+        s = Scenario()
+        s.recorder.source = ALAC_44
+        s.recorder.record(track("Intro", T, 30))
+        s.play(29)
+        s.recorder.source = AAC_48                  # said a second before the next track's audio
+        s.play(1)
+        s.recorder.record(track("Ting", T + 30, 20, number=2))
+        s.play(20.5)
+        self.assertEqual(s.stored(), {"Intro": "alac", "Ting": "aac"})
+
+    def test_a_sender_that_never_says_is_recorded_lossless_and_shown_so(self) -> None:
+        s = Scenario()
+        s.recorder.record(track("Intro", T, 30))
+        s.play(10)
+        (take,) = s.recorder.takes
+        self.assertEqual((take.source, archive.choose_format(take.heard)[0]), ("", "alac"))
+        s.recorder.source = AAC_48                  # shairport-sync is asked, and says
+        s.play(10)
+        self.assertEqual((take.source, archive.choose_format(take.heard)[0]), ("AAC/48000/F24/2", "aac"))
+
+    def test_the_option_takes_the_three_choices(self) -> None:
+        self.assertEqual(parse(["--archive", "/a"])[0].archive_format, "auto")
+        self.assertEqual(parse(["--archive", "/a", "--archive-format", "aac"])[0].archive_format, "aac")
+        self.assertEqual(parse(["--archive-format", "alac"])[0].archive_format, "alac")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            parse(["--archive-format", "flac"])
+
+    def test_the_recorder_s_setting_decides_if_there_is_one(self) -> None:
+        s = Scenario()
+        s.recorder.preference, s.recorder.source = "alac", AAC_48
+        s.recorder.record(track("Intro", T, 10))
+        s.play(10)
+        s.recorder.idle()
+        self.assertEqual(s.stored(), {"Intro": "alac"})
+
+
 class AudioAheadOfItsTime(unittest.TestCase):
     def test_audio_arriving_early_is_cut_where_it_plays(self) -> None:
         # shairport-sync's pipe delivers audio before the sender plays it: here 0.9 s, as on the Pi.
@@ -266,6 +372,20 @@ class Files(unittest.TestCase):
         self.assertNotIn("genre=", " ".join(command))
         self.assertEqual(command[command.index("-disposition:v") + 1], "attached_pic")
         self.assertNotIn("-disposition:v", archive.tagging_command("in.part", t, None, "out.m4a"))
+
+    def test_an_aac_file_differs_from_a_lossless_one_only_in_its_codec(self) -> None:
+        t = Track(key="k", title="Sweet Echo", artist="Ezra Collective", album="Here Because of Hope", number=3)
+        lossless = archive.tagging_command("in.part", t, "cover.jpg", "out.m4a")
+        lossy = archive.tagging_command("in.part", t, "cover.jpg", "out.m4a", archive.AAC)
+        at = lossless.index("alac")
+        self.assertEqual(lossy[:at] + ["alac"] + lossy[at + 3:], lossless, "the same container, tags and cover")
+        self.assertEqual(lossy[at:at + 3], ["aac", "-b:a", "256k"])
+
+    def test_either_way_the_track_counts_as_archived_under_every_name_it_did(self) -> None:
+        self.assertEqual(archive.EXTENSION, ".m4a")
+        for extension in (".flac", ".m4a", ".m4p", ".alac", ".mp3", ".opus", ".ogg", ".aiff", ".aif", ".wav"):
+            self.assertTrue(archive.archived("/a/Artist/Album/01 Title", lambda path: path.endswith(extension)), extension)
+        self.assertFalse(archive.archived("/a/Artist/Album/01 Title", lambda path: path.endswith(".txt")))
 
 
 if __name__ == "__main__":

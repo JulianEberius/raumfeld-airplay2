@@ -8,6 +8,7 @@ tested without a network, a speaker or a clock.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 
 # The volume a sender announces within this time of starting a session is its opening volume:
@@ -26,6 +27,10 @@ UNREPORTED_RESUME_SECONDS = 1.0
 PLAY_KEY_SECONDS = 3.0
 # A track's title, artist and album arrive one by one; they count once nothing changed this long.
 TRACK_SETTLE_SECONDS = 0.5
+
+# How shairport-sync describes what a sender sends: codec/rate/sample format/channels, such as
+# "ALAC/44100/S16_LE/2" or "AAC/48000/F24/5.1". Before it knows, it says things like "SSRC_NONE".
+SOURCE_FORMAT = re.compile(r"[A-Za-z0-9]+/\d+/\w+/[\w.]+")
 
 AIRPLAY_QUIET = -30.0   # AirPlay volume runs from -30 dB (quiet) to 0 dB (full); -144 dB is mute
 AIRPLAY_MUTE = -100.0
@@ -101,6 +106,8 @@ class Sink:
         self.yielded = False             # somebody gave the room another source: hands off until the sender plays anew
         self.play_asked_at = 0.0         # when the sender was last asked to play, after the speakers' play key
         self.now_playing = NowPlaying()
+        self.source_format = ""          # what the sender sends, as shairport-sync describes it; empty if not said
+        self.stream_type = ""            # how: "Classic", "Realtime" or "Buffered"
         # volume, on Raumfeld's 0-100 scale
         self.volume: int | None = None   # what the sender last asked for, or what the speakers had when it connected
         self.volume_set_at = 0.0         # when the sender last set it
@@ -129,10 +136,15 @@ class Sink:
             self.paused_at = now
 
     def sender_report(self, code: str, value: str, now: float) -> None:
-        """An item from the metadata feed: clip (sender's address), pbeg, pres, paus, pend, and the
-        track's title, artist and album."""
+        """An item from the metadata feed: clip (sender's address), pbeg, pres, paus, pend, the
+        track's title, artist and album, and what the sender's stream is (sdsc, styp)."""
         if code in NowPlaying.FIELDS:
             self.now_playing.report(code, value, now)
+        elif code == "sdsc":
+            # Said whenever decoding is set up: at a start, and when the sender switches as it plays.
+            self.source_format = value if SOURCE_FORMAT.fullmatch(value) else ""
+        elif code == "styp":
+            self.stream_type = value
         elif code == "clip":
             self.client = value or None
         elif code == "pbeg":
@@ -145,6 +157,7 @@ class Sink:
             self.pause_reported(now, final=False)
         elif code == "pend":
             self.connected_at = None
+            self.source_format = self.stream_type = ""
             self.now_playing.clear(now)
             self.pause_reported(now, final=True)
 

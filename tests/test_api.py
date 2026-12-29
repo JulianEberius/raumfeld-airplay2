@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
 
 from raumfeld_airplay import __version__, api, streaming
@@ -126,10 +127,29 @@ class TheRecordingSwitch(unittest.TestCase):
             "available": True, "enabled": True, "directory": "/archive", "takes": [
                 {"sink": "wohnzimmer", "room": "Wohnzimmer", "artist": "Ezra Collective",
                  "album": "Dance, No One's Watching", "title": "Intro", "state": "recording", "position": 10.0,
-                 "duration": 30.0},
+                 "duration": 30.0, "source": None, "format": "alac"},
                 {"sink": "wohnzimmer", "room": "Wohnzimmer", "artist": "Ezra Collective",
                  "album": "Dance, No One's Watching", "title": "Ting", "state": "waiting", "position": 0.0,
-                 "duration": 40.0}]})
+                 "duration": 40.0, "source": None, "format": "alac"}]})
+
+    def test_a_take_says_what_was_sent_and_what_it_will_be_stored_as(self) -> None:
+        house = House(self.state_dir)
+        house.recorder.source = "ALAC/44100/S16_LE/2"
+        house.recorder.record(track("Intro", T, 30))
+        house.play(10)
+        self.assertEqual([(take["source"], take["format"]) for take in house.takes()], [("ALAC/44100/S16_LE/2", "alac")])
+        house.recorder.source = "AAC/48000/F24/2"
+        house.play(10)
+        self.assertEqual([(take["source"], take["format"]) for take in house.takes()],
+                         [("ALAC/44100/S16_LE/2, AAC/48000/F24/2", "aac")])
+
+    def test_a_format_that_is_set_shows_from_the_start(self) -> None:
+        house = House(self.state_dir)
+        house.bridge = Bridge(Settings(state_dir=self.state_dir, archive="/archive", archive_format="aac"))
+        house.sink.recorder = house.bridge.new_recorder()
+        house.bridge.sinks[house.sink.id] = house.sink
+        house.recorder.record(track("Intro", T, 30))
+        self.assertEqual([(take["source"], take["format"]) for take in house.takes()], [(None, "aac")])
 
     def test_a_track_in_the_archive_already_shows_as_skipped_at_where_it_plays(self) -> None:
         with tempfile.TemporaryDirectory() as archive:
@@ -222,10 +242,12 @@ class Status(unittest.TestCase):
             sink, now = house.sink, 1000.0
             self.assertEqual(house.bridge.status_report(now)["rooms"], [{
                 "id": "wohnzimmer", "room": "Wohnzimmer", "port": 7001, "session_open": False, "playing": False,
-                "sender": None, "volume": None, "track": None, "yielded": False, "listeners": 0}])
+                "sender": None, "volume": None, "track": None, "source_format": None, "stream_type": None,
+                "yielded": False, "listeners": 0}])
             sink.session_event("active-begins", now)
             for code, value in (("clip", "192.168.0.56"), ("asar", "Pink Floyd"), ("asal", "Wish You Were Here"),
-                                ("minm", "Shine On You Crazy Diamond (Pts. 1-5)")):
+                                ("minm", "Shine On You Crazy Diamond (Pts. 1-5)"), ("styp", "Buffered"),
+                                ("sdsc", "AAC/48000/F24/2")):
                 sink.sender_report(code, value, now)
             sink.audio_arrived(now + 1)
             sink.volume = 61
@@ -237,9 +259,91 @@ class Status(unittest.TestCase):
                 "version": __version__, "api": 1,
                 "rooms": [{"id": "wohnzimmer", "room": "Wohnzimmer", "port": 7001, "session_open": True, "playing": True,
                            "sender": "192.168.0.56", "volume": 61, "yielded": True, "listeners": 0,
+                           "source_format": "AAC/48000/F24/2", "stream_type": "Buffered",
                            "track": {"artist": "Pink Floyd", "album": "Wish You Were Here",
                                      "title": "Shine On You Crazy Diamond (Pts. 1-5)"}}],
                 "zones": [{"rooms": ["wohnzimmer"], "leader": "wohnzimmer"}]})
+
+
+class WhatTheSenderSends(unittest.IsolatedAsyncioTestCase):
+    """How the bridge learns what a sender's stream is, and passes it on to the archive."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+        self.house = House(directory.name)
+        self.bridge, self.sink = self.house.bridge, self.house.sink
+
+    def busctl(self, script: str) -> None:
+        """Puts a stand-in for busctl first on the path, for as long as the test runs."""
+        path = os.path.join(self.directory, "busctl")
+        with open(path, "w") as file:
+            file.write("#!/bin/sh\n" + script)
+        os.chmod(path, 0o755)
+        before = os.environ["PATH"]
+        os.environ["PATH"] = self.directory + os.pathsep + before
+        self.addCleanup(os.environ.__setitem__, "PATH", before)
+
+    def test_audio_is_recorded_under_what_the_feed_last_said(self) -> None:
+        self.house.recorder.record(track("Intro", time.time() - 1, 30))   # the bridge stamps audio with the real clock
+        reading, writing = os.pipe()
+        self.addCleanup(os.close, reading)
+        self.addCleanup(os.close, writing)
+        with self.assertLogs("raumfeld-airplay", "INFO") as logged:
+            for said in ("ALAC/44100/S16_LE/2", "ALAC/44100/S16_LE/2", "AAC/48000/F24/2"):
+                self.bridge.sender_report(self.sink, "styp", "Buffered")
+                self.bridge.sender_report(self.sink, "sdsc", said)
+                os.write(writing, bytes(4096))
+                self.bridge.on_audio(reading, self.sink)
+        (take,) = self.house.recorder.takes
+        self.assertEqual(take.heard, {"ALAC/44100/S16_LE/2": 8192, "AAC/48000/F24/2": 4096})
+        self.assertEqual(logged.output, [
+            "INFO:raumfeld-airplay:wohnzimmer: the sender's stream is ALAC/44100/S16_LE/2 (Buffered)",
+            "INFO:raumfeld-airplay:wohnzimmer: the sender's stream is AAC/48000/F24/2 (Buffered)"], "said when it changes")
+
+    async def test_shairport_sync_is_asked_once_if_the_feed_has_not_said(self) -> None:
+        self.busctl('case "$*" in\n'
+                    '*RemoteControl*StreamType) echo \'{"type":"s","data":"Buffered"}\';;\n'
+                    '*SourceFormat) echo \'{"type":"s","data":"AAC/48000/F24/2"}\';;\n'
+                    'esac\n')
+        now = 1000.0
+        self.sink.session_event("active-begins", now)
+        self.sink.audio_arrived(now + 1.5)
+        self.bridge.ask_sources(now + 1.5)
+        self.assertFalse(self.sink.source_asked, "the feed is given two seconds to say it")
+        self.sink.audio_arrived(now + 2.5)
+        with self.assertLogs("raumfeld-airplay", "INFO") as logged:
+            self.bridge.ask_sources(now + 2.5)
+            self.assertTrue(self.sink.source_asked)
+            for _ in range(200):
+                if self.sink.source_format:
+                    break
+                await asyncio.sleep(0.01)
+        self.assertEqual((self.sink.source_format, self.sink.stream_type), ("AAC/48000/F24/2", "Buffered"))
+        self.assertIn("the sender's stream is AAC/48000/F24/2 (Buffered)", logged.output[0])
+        # Not again in this session, whatever came of it; but in the next.
+        self.sink.source_format = ""
+        self.bridge.ask_sources(now + 3.0)
+        self.assertEqual(len(asyncio.all_tasks()), 1)
+        self.sink.source_asked = False
+        self.sink.sender_report("sdsc", "ALAC/44100/S16_LE/2", now + 3.0)
+        self.bridge.ask_sources(now + 3.0)
+        self.assertFalse(self.sink.source_asked, "the feed has said: nothing to ask")
+
+    async def test_what_the_feed_says_meanwhile_counts(self) -> None:
+        self.busctl('sleep 0.2; echo \'{"type":"s","data":"AAC/48000/F24/2"}\'\n')
+        asking = asyncio.ensure_future(self.bridge.read_source(self.sink))
+        await asyncio.sleep(0.05)
+        self.sink.sender_report("sdsc", "ALAC/44100/S16_LE/2", 1000.0)
+        await asking
+        self.assertEqual(self.sink.source_format, "ALAC/44100/S16_LE/2")
+
+    async def test_a_shairport_sync_that_does_not_answer_leaves_it_unknown(self) -> None:
+        self.busctl("echo 'Failed to get property SourceFormat: Unit not found' >&2; exit 1\n")
+        with self.assertNoLogs("raumfeld-airplay", "INFO"):
+            await self.bridge.read_source(self.sink)
+        self.assertEqual((self.sink.source_format, self.sink.stream_type), ("", ""))
 
 
 class OverHttp(unittest.IsolatedAsyncioTestCase):
