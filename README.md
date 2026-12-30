@@ -30,7 +30,7 @@ sudo apt install ./raumfeld-airplay_*.deb
 That is all: the bridge starts, finds the Raumfeld system on its own and offers one AirPlay
 speaker per room. There are packages for Debian 13 and 12 (which Raspberry Pi OS is based on),
 for arm64 (Raspberry Pi 3 and later with a 64-bit system) and amd64. The package's name says
-which: `raumfeld-airplay_1.4.0+debian13_arm64.deb`.
+which: `raumfeld-airplay_1.4.1+debian13_arm64.deb`.
 
 The package brings its own copies of [shairport-sync](https://github.com/mikebrady/shairport-sync)
 and [nqptp](https://github.com/mikebrady/nqptp) in `/opt/raumfeld-airplay/bin`, and runs both
@@ -272,7 +272,7 @@ curl http://pi.local:8090/api/v1/status
 ```
 
 ```json
-{"version": "1.4.0", "api": 1, "rooms": [
+{"version": "1.4.1", "api": 1, "rooms": [
   {"id": "wohnzimmer", "room": "Wohnzimmer", "port": 7001, "session_open": true, "playing": true,
    "sender": "192.168.0.56", "volume": 61, "yielded": false, "listeners": 1,
    "source_format": "AAC/48000/F24/2", "stream_type": "Buffered",

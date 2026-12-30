@@ -458,6 +458,21 @@ class WhatTheBridgeSays(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         writer.close()
 
+    async def test_paused_speakers_are_not_started_anew(self) -> None:
+        # On 2026-12-30 a sender didn't heed the speakers' pause key. They stopped reading, and 7 s later were started.
+        _, writer = await self.fetch()
+        zone = self.play()
+        await self.stream()
+        zone.speaker_state = "PAUSED_PLAYBACK"
+        (listener,) = self.sink.listeners
+        listener._limit = 2 * len(self.FRAME)
+        with self.assertLogs("raumfeld-airplay", "WARNING"):
+            for _ in range(4):
+                self.bridge.broadcast(self.sink, self.FRAME)
+        self.assertEqual(self.sink.listeners, set())
+        self.assertFalse(zone.restart)
+        writer.close()
+
     async def test_the_start_is_told_once_and_then_the_health(self) -> None:
         now = self.sink.last_output = 5000.0
         start = Start(began=now - 30, grouped=now - 29, prepared=now - 28.5, asked=now - 28.5, answered=now - 8,

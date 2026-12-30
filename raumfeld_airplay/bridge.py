@@ -293,7 +293,7 @@ class Bridge:
                 sink.listeners.discard(listener)
                 listener.abandon()
                 for zone in self.zones.values():
-                    if zone.leader == sink.id:
+                    if zone.leader == sink.id and zone.speaker_state != PAUSED_STATE:
                         zone.restart = True
 
     async def run_encoder(self, sink: LiveSink) -> None:
@@ -973,6 +973,8 @@ class Bridge:
                 idle = now - leader.last_audio
                 if idle > 0.15 and leader.listeners:
                     self.feed(leader, gap_filler)   # keeps the speakers' stream alive until the audio arrives
+                elif zone.speaker_state == PAUSED_STATE:
+                    zone.last_listener = now   # nor should they, whether or not the sender heeds their pause key
                 elif idle < 0.15 and not leader.listeners and now - zone.last_listener > 15:
                     # Audio is coming in but the speakers aren't fetching it (any more): start over.
                     log.warning("the speakers aren't fetching %s's stream (%s)", leader.id, self.describe_listeners(leader, now))
