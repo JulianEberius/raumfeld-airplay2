@@ -23,6 +23,8 @@ ECHO_SECONDS = 3.0
 ECHO_TOLERANCE = 0.06
 # Audio this long after a reported pause means a resume that wasn't reported.
 UNREPORTED_RESUME_SECONDS = 1.0
+# A paused sender may go on to send, in silence. After so much of it all it played has been heard.
+SILENCE_PLAYS_OUT_SECONDS = 6.0
 # The speakers' play key is acted on at most this often.
 PLAY_KEY_SECONDS = 3.0
 # A track's title, artist and album arrive one by one; they count once nothing changed this long.
@@ -104,6 +106,8 @@ class Sink:
         self.connected_at: float | None = None   # when the sender began its play session; None between sessions
         self.client: str | None = None   # the sender's address, once its metadata feed has told it
         self.yielded = False             # somebody gave the room another source: hands off until the sender plays anew
+        self.silent_since = 0.0          # since when a paused sender has been sending silence; 0 if it isn't
+        self.pause_asked = False         # the sender was asked to pause, after the speakers' pause key
         self.play_asked_at = 0.0         # when the sender was last asked to play, after the speakers' play key
         self.now_playing = NowPlaying()
         self.source_format = ""          # what the sender sends, as shairport-sync describes it; empty if not said
@@ -123,6 +127,7 @@ class Sink:
     def play_reported(self, now: float) -> None:
         """Play is starting or resuming: expect audio shortly. A deliberate play also ends a yield."""
         self.paused_at, self.resumed_at = 0.0, now
+        self.silent_since, self.pause_asked = 0.0, False
         self.session_open, self.session_began = True, now
         self.yielded = False
 
@@ -169,6 +174,15 @@ class Sink:
             self.yielded = False
         elif name == "active-ends":
             self.session_open, self.client = False, None
+
+    def silence_arrived(self, now: float) -> bool:
+        """Silence from a sender that says it paused, but whose stream goes on, as the first
+        AirPlay's does. Once all it played has been heard, that counts as the pause; at once if it
+        was the speakers' key that paused it. True if the silence is not to be played."""
+        self.silent_since = self.silent_since or now
+        if not self.paused_at and (self.pause_asked or now - self.silent_since > SILENCE_PLAYS_OUT_SECONDS):
+            self.paused_at = now
+        return bool(self.paused_at)
 
     def audio_arrived(self, now: float) -> None:
         self.last_audio = now

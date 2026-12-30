@@ -93,5 +93,5 @@ def takes(sink_id: str, room_name: str, recorder: Recorder) -> list[dict[str, ob
     return [{"sink": sink_id, "room": room_name, "artist": take.track.artist, "album": take.track.album,
              "title": take.track.title, "state": take.state, "position": round(recorder.progress(take), 1),
              "duration": round(take.track.duration, 1) if take.track.duration > 0 else None,
-             "source": take.source or None, "format": choose_format(take.heard, recorder.preference)[0]}
+             "source": take.source or None, "format": choose_format(take.heard, recorder.preference, take.track.codec)[0]}
             for take in recorder.takes]

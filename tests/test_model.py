@@ -88,6 +88,35 @@ class WhenARoomShouldPlay(unittest.TestCase):
         self.assertFalse(wants(s, T + 0.1))
 
 
+class ASenderThatPausesInSilence(unittest.TestCase):
+    """The first AirPlay's stream goes on through a pause."""
+
+    def playing(self) -> Sink:
+        s = sink()
+        s.play_reported(T - 60)
+        s.audio_arrived(T)
+        return s
+
+    def test_what_it_played_is_heard_to_the_end_before_the_room_stops(self) -> None:
+        s = self.playing()
+        self.assertFalse(s.silence_arrived(T + 1))
+        s.audio_arrived(T + 1)
+        self.assertTrue(wants(s, T + 1.1))
+        self.assertTrue(s.silence_arrived(T + 8))
+        self.assertFalse(wants(s, T + 8))
+        s.play_reported(T + 100)
+        self.assertTrue(wants(s, T + 100.1))
+        self.assertFalse(s.silence_arrived(T + 100.2), "the silence before its sound is let through")
+
+    def test_after_the_speakers_pause_key_the_play_key_works_at_once(self) -> None:
+        s = self.playing()
+        s.pause_asked = True
+        self.assertTrue(s.silence_arrived(T + 0.5))
+        self.assertFalse(wants(s, T + 0.5))
+        self.assertTrue(s.play_key_pressed(T + 10))
+        self.assertTrue(wants(s, T + 10.1))
+
+
 class HowRoomsGroup(unittest.TestCase):
     def setUp(self) -> None:
         self.k, self.w = sink("kueche"), sink("wohnzimmer")

@@ -30,7 +30,8 @@ REPORTS = {"pbeg": "play begins", "pres": "resume", "paus": "pause", "pend": "pl
            "sdsc": "source format", "styp": "stream type",
            # What only a sender of the first AirPlay tells here; AirPlay 2 has its now-playing record.
            "mdst": "song begins", "mden": "song ends", "asgn": "genre", "ascp": "composer", "astn": "track number",
-           "asdn": "disc number", "asdc": "disc count", "aeSI": "song ID", "caps": "play state",
+           "asdn": "disc number", "asdc": "disc count", "aeSI": "song ID", "asfm": "format",
+           "caps": "play state",
            "prgr": "progress", "phbt": "frame position"}
 NUMBERS = {"astn", "asdn", "asdc", "aeSI", "caps"}   # sent as big-endian binary numbers
 CLASSIC = "Classic"   # the stream type of the first AirPlay

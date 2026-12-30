@@ -100,6 +100,7 @@ class Track:
     playing: bool = True
     cover: str = ""           # the cover image shairport-sync saved, if any
     song: int | None = None   # its ID in Apple's store
+    codec: str = ""           # "AAC" or "ALAC", if the sender says what the song was before it was sent
 
     @property
     def start(self) -> float:
@@ -187,6 +188,10 @@ class SongReports:
         else:
             self._arriving[code] = value
 
+    @property
+    def paused(self) -> bool:
+        return self._details.get("caps") in self.PAUSED
+
     def track(self, now: float) -> Track | None:
         """What was told since this was last asked, once it is complete."""
         details = self._details
@@ -205,7 +210,8 @@ class SongReports:
         return Track(key=details.get("aeSI") or f"{artist}\n{album}\n{title}", title=title, artist=artist, album=album,
                      genre=details.get("asgn", ""), composer=details.get("ascp", ""), number=count("astn"),
                      disc=count("asdn"), discs=count("asdc"), duration=(end - begin) % 2**32 / RATE,
-                     elapsed=now - start, stamp=now, playing=details.get("caps") not in self.PAUSED, song=count("aeSI"))
+                     elapsed=now - start, stamp=now, playing=not self.paused, song=count("aeSI"),
+                     codec=codec if (codec := details.get("asfm", "").upper()) in LOSSY_CODECS + LOSSLESS_CODECS else "")
 
 
 def numbers(value: str, count: int) -> list[int]:
@@ -222,12 +228,15 @@ def lossy(description: str) -> bool | None:
     return True if codec in LOSSY_CODECS else False if codec in LOSSLESS_CODECS else None
 
 
-def choose_format(heard: Mapping[str, int], preference: str = "auto") -> tuple[str, str]:
+def choose_format(heard: Mapping[str, int], preference: str = "auto", codec: str = "") -> tuple[str, str]:
     """What a take is stored as, and why. `heard` is how many bytes of its audio arrived under each
-    description of the sender's stream, "" for none. Audio that was lossy on its way gains nothing
-    from a lossless file; where the sender didn't say, the file is lossless, which is never wrong."""
+    description of the sender's stream, "" for none, and `codec` what the sender says the song was
+    before that, if it does. Audio that was lossy on its way gains nothing from a lossless file;
+    where the sender didn't say, the file is lossless, which is never wrong."""
     if preference in (ALAC, AAC):
         return preference, "as set with --archive-format"
+    if lossy(codec):
+        return AAC, f"the sender says it was {codec}"
     lossy_ones = [description for description in heard if lossy(description)]
     others = [description for description in heard if description and description not in lossy_ones]
     if sum(heard[description] for description in lossy_ones) > FORMAT_TOLERANCE * PCM_BYTES_PER_SECOND:
@@ -529,7 +538,7 @@ class Recorder:
         if take.state == "recording":
             if take.position >= take.track.duration - END_TOLERANCE:
                 assert take.writer
-                encoding, why = choose_format(take.heard, self.preference)
+                encoding, why = choose_format(take.heard, self.preference, take.track.codec)
                 take.writer.finish(take.track, encoding)
                 self.busy.discard(take.stem)
                 log.info("archiving %s%s as %s: %s", describe(take.track),

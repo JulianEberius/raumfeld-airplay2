@@ -256,6 +256,12 @@ class WhatATrackIsStoredAs(unittest.TestCase):
         s.play(10)
         self.assertEqual((take.source, archive.choose_format(take.heard)[0]), ("AAC/48000/F24/2", "aac"))
 
+    def test_what_the_sender_says_of_the_song_counts_more_than_how_it_was_sent(self) -> None:
+        self.assertEqual(archive.choose_format({ALAC_44: 200 * SECOND}, codec="AAC"), ("aac", "the sender says it was AAC"))
+        self.assertEqual(archive.choose_format({ALAC_44: 200 * SECOND}, codec="ALAC")[0], "alac")
+        self.assertEqual(archive.choose_format({AAC_48: 200 * SECOND}, codec="ALAC")[0], "aac")
+        self.assertEqual(archive.choose_format({ALAC_44: 200 * SECOND}, "alac", "AAC")[0], "alac")
+
     def test_the_option_takes_the_three_choices(self) -> None:
         self.assertEqual(parse(["--archive", "/a"])[0].archive_format, "auto")
         self.assertEqual(parse(["--archive", "/a", "--archive-format", "aac"])[0].archive_format, "aac")
@@ -366,12 +372,12 @@ class ClassicAirPlay(unittest.TestCase):
 
     def test_a_song_is_placed_in_time_across_the_count_starting_over(self) -> None:
         for start in (T - 100, T + 1.5, T + 100):
-            t = self.reports(start, 180, astn="4", asdn="2", asdc="5", aeSI="1452536887", caps="4").track(T + 3)
+            t = self.reports(start, 180, astn="4", asdn="2", asdc="5", aeSI="1452536887", asfm="aac", caps="4").track(T + 3)
             assert t is not None
             self.assertAlmostEqual(t.start, start - 0.1, places=3)   # as the audio is taken to play so much sooner
             self.assertAlmostEqual(t.duration, 180, places=3)
-            self.assertEqual((t.title, t.artist, t.album, t.number, t.disc, t.discs, t.song, t.playing),
-                             ("Ting", "Ezra Collective", "Live", 4, 2, 5, 1452536887, True))
+            self.assertEqual((t.title, t.artist, t.album, t.number, t.disc, t.discs, t.song, t.codec, t.playing),
+                             ("Ting", "Ezra Collective", "Live", 4, 2, 5, 1452536887, "AAC", True))
 
     def test_it_is_told_once_and_only_when_complete(self) -> None:
         reports = self.reports(T, 180)

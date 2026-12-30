@@ -196,6 +196,8 @@ class Bridge:
             return
         if not data:
             return
+        if sink.song.paused and data.count(0) == len(data) and sink.silence_arrived(time.monotonic()):
+            return
         sink.audio_arrived(time.monotonic())
         sink.flushed = False
         sink.stats["bytes"] += len(data)
@@ -221,6 +223,8 @@ class Bridge:
             sink.song.report(code, value, time.time() - time.clock_gettime(time.CLOCK_MONOTONIC_RAW))
             if code == "pend":
                 sink.song.clear()
+            elif code == "mden" and not sink.song.paused and sink.silent_since:
+                sink.play_reported(time.monotonic())   # it had paused; its sound follows
             if sink.recorder:
                 if sink.stream_type == shairport.CLASSIC:
                     self.record_classic(sink, sink.recorder)
@@ -916,6 +920,7 @@ class Bridge:
                 zone.start.playing = polled
             if state == PAUSED_STATE and zone.speaker_state in PLAYING_STATES and not leader.paused_at:
                 log.info("%s: pause pressed on the speakers; asking the sender to pause", leader.id)
+                leader.pause_asked = True
                 self.spawn(self.remote(leader, "Pause"))
             zone.speaker_state = state
         zone.speakers_played = zone.speakers_played or state in PLAYING_STATES

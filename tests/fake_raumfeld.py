@@ -8,6 +8,8 @@ to play, and writes what it was asked to do to standard output.
 
     python3 tests/fake_raumfeld.py "Test A" "Test B"
 
+Fetching /press/pause or /press/play from it is a press of that key on the speakers.
+
 Run the bridge against it with --host 127.0.0.1 --no-search and its own --port, --airplay-port,
 --first-offset, --run-dir and --state-dir, so that it neither finds the real host nor collides
 with a running bridge.
@@ -95,6 +97,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/dropRoomJob":
             System.remove(query["roomUDN"])
             say(f"host: {System.rooms[query['roomUDN']]} left its zone")
+        elif path in ("/press/pause", "/press/play"):   # a key on the speakers
+            for zone, state in list(System.state.items()):
+                if path.endswith("pause") and state == "PLAYING":
+                    System.state[zone] = "PAUSED_PLAYBACK"
+                elif path.endswith("play") and state in ("PAUSED_PLAYBACK", "STOPPED") and zone in System.zones:
+                    System.state[zone] = "PLAYING"
+                    threading.Thread(target=fetch, args=(zone, System.uri.get(zone, "")), daemon=True).start()
+            say(f"key: {path}")
         if path == "/listDevices":
             devices = "".join(f"<device udn='{zone}' location='http://127.0.0.1:{PORT}/renderer/{zone}.xml'>zone</device>"
                               for zone in System.zones)
