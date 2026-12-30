@@ -30,7 +30,7 @@ sudo apt install ./raumfeld-airplay_*.deb
 That is all: the bridge starts, finds the Raumfeld system on its own and offers one AirPlay
 speaker per room. There are packages for Debian 13 and 12 (which Raspberry Pi OS is based on),
 for arm64 (Raspberry Pi 3 and later with a 64-bit system) and amd64. The package's name says
-which: `raumfeld-airplay_1.2.0+debian13_arm64.deb`.
+which: `raumfeld-airplay_1.2.1+debian13_arm64.deb`.
 
 The package brings its own copies of [shairport-sync](https://github.com/mikebrady/shairport-sync)
 and [nqptp](https://github.com/mikebrady/nqptp) in `/opt/raumfeld-airplay/bin`, and runs both
@@ -94,7 +94,7 @@ DIRECTORY/Artist/Album/NN Title.m4a
 ```
 
 which the Music app on a Mac or an iPhone plays, tagged with title, artist, album, track
-number, genre and composer, with the cover embedded and saved next to it as `cover.jpg`.
+number, disc number (if the sender tells it), genre and composer, with the cover embedded and saved next to it as `cover.jpg`.
 Tracks already in the archive, as M4A (also protected M4P from old iTunes
 purchases), FLAC, MP3, Opus, Ogg, AIFF or WAV, are skipped. The layout is the one
 the Music app and iTunes use for their folders, so the archive can share a folder with a library
@@ -265,7 +265,7 @@ curl http://pi.local:8090/api/v1/status
 ```
 
 ```json
-{"version": "1.2.0", "api": 1, "rooms": [
+{"version": "1.2.1", "api": 1, "rooms": [
   {"id": "wohnzimmer", "room": "Wohnzimmer", "port": 7001, "session_open": true, "playing": true,
    "sender": "192.168.0.56", "volume": 61, "yielded": false, "listeners": 1,
    "source_format": "AAC/48000/F24/2", "stream_type": "Buffered",

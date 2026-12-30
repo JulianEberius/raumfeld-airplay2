@@ -14,4 +14,4 @@
     announce   making the bridge findable on the network, through Avahi
 """
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"

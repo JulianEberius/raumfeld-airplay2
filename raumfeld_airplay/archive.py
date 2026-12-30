@@ -84,6 +84,8 @@ class Track:
     genre: str = ""
     composer: str = ""
     number: int | None = None
+    disc: int | None = None   # of an album with several
+    discs: int | None = None  # how many it has
     duration: float = 0.0
     elapsed: float = 0.0      # how far into the track the sender was ...
     stamp: float = 0.0        # ... at this time (Unix time, the sender's clock)
@@ -118,6 +120,10 @@ def parse_now_playing(data: bytes | str) -> Track | None:
         value = get(name)
         return value.strip() if isinstance(value, str) else ""
 
+    def count(name: str) -> int | None:
+        value = get(name)
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
     title, stamp_text = text("Title"), get("Timestamp")
     duration, elapsed, rate = get("Duration"), get("ElapsedTime"), get("PlaybackRate")
     if not title or not isinstance(stamp_text, str) or not isinstance(duration, (int, float)) \
@@ -129,12 +135,11 @@ def parse_now_playing(data: bytes | str) -> Track | None:
         return None
     artist, album = text("Artist"), text("Album")
     identifier = get("UniqueIdentifier") or get("ContentItemIdentifier")
-    number = get("TrackNumber")
     cover = get("kShairportSyncNowPlayingInfoArtworkFilePath", full=True)
     cover_path = urllib.parse.unquote(cover[len("file://"):]) if isinstance(cover, str) and cover.startswith("file://") else ""
     return Track(key=str(identifier) if identifier else f"{artist}\n{album}\n{title}",
                  title=title, artist=artist, album=album, genre=text("Genre"), composer=text("Composer"),
-                 number=number if isinstance(number, int) and not isinstance(number, bool) and number > 0 else None,
+                 number=count("TrackNumber"), disc=count("DiscNumber"), discs=count("TotalDiscCount"),
                  duration=float(duration), elapsed=float(elapsed), stamp=stamp,
                  playing=not isinstance(rate, (int, float)) or rate > 0, cover=cover_path)
 
@@ -194,6 +199,14 @@ def encoder_command(output: str) -> list[str]:
             "-c:a", "flac", "-compression_level", "8", "-f", "flac", output]
 
 
+def disc_tag(track: Track) -> str:
+    """Which disc the track is on, as in "2/5". Raumfeld lists an album by track number and mixes
+    its discs up without it; with it each further disc is an album of its own, "Title [Disc 2]"."""
+    if not track.disc:
+        return ""
+    return f"{track.disc}/{track.discs}" if track.discs and track.discs >= track.disc else str(track.disc)
+
+
 def tagging_command(source: str, track: Track, cover: str | None, output: str, encoding: str = ALAC) -> list[str]:
     """ffmpeg turning the recorded audio into the track's file, as Apple Lossless or as AAC, with
     its tags and cover."""
@@ -204,7 +217,7 @@ def tagging_command(source: str, track: Track, cover: str | None, output: str, e
     if cover:
         command += ["-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"]
     tags = {"title": track.title, "artist": track.artist, "album": track.album, "genre": track.genre,
-            "composer": track.composer, "track": str(track.number) if track.number else ""}
+            "composer": track.composer, "track": str(track.number) if track.number else "", "disc": disc_tag(track)}
     for name, value in tags.items():
         if value:
             command += ["-metadata", f"{name}={value}"]
@@ -423,7 +436,8 @@ class Recorder:
                 encoding, why = choose_format(take.heard, self.preference)
                 take.writer.finish(take.track, encoding)
                 self.busy.discard(take.stem)
-                log.info("archiving %s as %s: %s", describe(take.track), FORMAT_NAMES[encoding], why)
+                log.info("archiving %s%s as %s: %s", describe(take.track),
+                         f" (disc {disc_tag(take.track)})" if take.track.disc else "", FORMAT_NAMES[encoding], why)
             else:
                 log.info("not archiving %s: heard %.0f of %.0f seconds", describe(take.track),
                          take.position - take.first, take.track.duration)

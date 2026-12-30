@@ -310,6 +310,19 @@ class Records(unittest.TestCase):
         self.assertEqual(t.cover, "/tmp/shairport-sync/.cache/coverart/cover-5bb8.jpg")
         self.assertTrue(t.playing)
 
+    def test_the_disc_is_read_and_tagged(self) -> None:
+        def tagged(**values: object) -> list[str]:
+            data = json.loads(self.RECORD)
+            for name, value in values.items():
+                data["data"]["kMRMediaRemoteNowPlayingInfo" + name] = {"type": "t", "data": value}
+            t = archive.parse_now_playing(json.dumps(data))
+            assert t is not None
+            return [part for part in archive.tagging_command("in", t, None, "out") if part.startswith("disc=")]
+        self.assertEqual(tagged(DiscNumber=2, TotalDiscCount=5), ["disc=2/5"])
+        self.assertEqual(tagged(DiscNumber=2), ["disc=2"])
+        self.assertEqual(tagged(DiscNumber=0), [])
+        self.assertEqual(tagged(), [])
+
     def test_record_without_timing_is_useless(self) -> None:
         data = json.loads(self.RECORD)
         del data["data"]["kMRMediaRemoteNowPlayingInfoTimestamp"]
