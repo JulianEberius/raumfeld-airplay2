@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import functools
 import logging
 import os
 import socket
@@ -57,6 +58,7 @@ class Settings:
     head_start: float = streaming.HEAD_START   # seconds of the stream a speaker is sent at once when it connects
     archive: str = ""               # where complete tracks are archived as files; no archive if empty
     archive_format: str = "auto"    # what they are stored as: one of archive.ARCHIVE_FORMATS
+    store: str = "us"               # the country whose Apple store is asked for a track's disc and cover
 
 
 class LiveListener(Listener):
@@ -103,6 +105,7 @@ class LiveSink(Sink):
         self.path = streaming.stream_path(identity.id, fmt)
         self.stream_header = b""    # what the encoder's output began with, for formats that have a header
         self.metadata = shairport.MetadataFeed()
+        self.song = archive.SongReports()    # what a sender of the first AirPlay tells of its song
         self.process: asyncio.subprocess.Process | None = None   # its shairport-sync
         self.encoder: asyncio.subprocess.Process | None = None   # its ffmpeg
         self.tasks: list[asyncio.Task[None]] = []
@@ -163,7 +166,7 @@ class Bridge:
         self.retry_after = 0.0                          # no new attempt before this time, after a failed one
         self.stats_since = time.monotonic()
         self.archiving: set[str] = set()                # tracks being archived, by any speaker
-        self.open_writer: archive.OpenWriter = archive.FileWriter
+        self.open_writer: archive.OpenWriter = functools.partial(archive.FileWriter, store=settings.store)
         self.background: set[asyncio.Future[object]] = set()   # what runs beside the main loop, until it is done
         # The archive's switch: there is one if there is a directory, and it is on until switched off.
         self.recording = bool(settings.archive) and self.store.recording()
@@ -215,12 +218,26 @@ class Bridge:
             self.sender_report(sink, code, value)
             if code in ("pbeg", "pend"):
                 sink.source_asked = False
+            sink.song.report(code, value, time.time() - time.clock_gettime(time.CLOCK_MONOTONIC_RAW))
+            if code == "pend":
+                sink.song.clear()
             if sink.recorder:
+                if sink.stream_type == shairport.CLASSIC:
+                    self.record_classic(sink, sink.recorder)
                 if code == "pend":
                     sink.recorder.stop()
                 elif code in ("minm", "pbeg", "pres"):
                     # The sender has a new now-playing record, with the timing the archive cuts by.
                     sink.track_due = time.monotonic() + 0.3
+
+    @staticmethod
+    def record_classic(sink: LiveSink, recorder: archive.Recorder) -> None:
+        """Passes on what a sender of the first AirPlay told of its song, once that is complete."""
+        track = sink.song.track(time.time())
+        if track and track.playing:
+            recorder.record(track)
+        elif track:
+            recorder.paused(time.time())
 
     def sender_report(self, sink: LiveSink, code: str, value: str) -> None:
         """Passes an item of the metadata feed on to the sink, and says it when the sender's stream
@@ -820,7 +837,9 @@ class Bridge:
             if not sink.recorder:
                 continue
             playing = now - sink.last_audio < 1.0
-            if sink.track_due and now >= sink.track_due or playing and not sink.track_due:
+            if sink.stream_type == shairport.CLASSIC:
+                pass   # it has no such record: what is there is an earlier sender's
+            elif sink.track_due and now >= sink.track_due or playing and not sink.track_due:
                 # As reported, and every 5 seconds while audio flows, in case a report was missed.
                 sink.track_due = now + 5.0 if playing else 0.0
                 self.spawn(self.read_track(sink))

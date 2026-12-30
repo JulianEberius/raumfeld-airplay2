@@ -27,7 +27,13 @@ SENDER_ADDRESS = "clip"
 REPORTS = {"pbeg": "play begins", "pres": "resume", "paus": "pause", "pend": "play ends",
            "pfls": "flush", "snam": "name", SENDER_ADDRESS: "address",
            "minm": "title", "asar": "artist", "asal": "album",
-           "sdsc": "source format", "styp": "stream type"}
+           "sdsc": "source format", "styp": "stream type",
+           # What only a sender of the first AirPlay tells here; AirPlay 2 has its now-playing record.
+           "mdst": "song begins", "mden": "song ends", "asgn": "genre", "ascp": "composer", "astn": "track number",
+           "asdn": "disc number", "asdc": "disc count", "aeSI": "song ID", "caps": "play state",
+           "prgr": "progress", "phbt": "frame position"}
+NUMBERS = {"astn", "asdn", "asdc", "aeSI", "caps"}   # sent as big-endian binary numbers
+CLASSIC = "Classic"   # the stream type of the first AirPlay
 
 _ITEM = re.compile(rb'<item><type>([0-9a-f]{8})</type><code>([0-9a-f]{8})</code><length>\d+</length>'
                    rb'(?:\s*<data encoding="base64">\s*([^<]*)</data>)?\s*</item>')
@@ -36,6 +42,8 @@ _ITEM = re.compile(rb'<item><type>([0-9a-f]{8})</type><code>([0-9a-f]{8})</code>
 # How far ahead of playing it shairport-sync writes audio into the pipe. 1.0 is its own default
 # for pipes; it is set here so that the archive's timing doesn't change with that default.
 PIPE_AHEAD = 1.0
+# How often shairport-sync says which frame plays when, in seconds, which gives the first AirPlay's progress a time.
+FRAME_POSITION_EVERY = 1.0
 
 
 def configuration(name: str, port: int, device_id_offset: int, tag: str, fifo: str, metadata_fifo: str,
@@ -76,6 +84,7 @@ metadata =
 	enabled = "yes";
 	include_cover_art = "no";
 	pipe_name = "{metadata_fifo}";
+	progress_interval = {FRAME_POSITION_EVERY};
 }};
 '''
 
@@ -98,7 +107,8 @@ class MetadataFeed:
             if code not in REPORTS:
                 continue
             try:
-                value = base64.b64decode(match.group(3) or b"").decode(errors="replace")
+                payload = base64.b64decode(match.group(3) or b"")
+                value = str(int.from_bytes(payload, "big")) if code in NUMBERS else payload.decode(errors="replace")
             except ValueError:
                 value = ""
             items.append((code, value))

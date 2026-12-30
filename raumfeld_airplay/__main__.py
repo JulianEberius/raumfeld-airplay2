@@ -68,6 +68,8 @@ def parse(arguments: list[str] | None = None) -> tuple[Settings, bool]:
     add("--archive-format", default=defaults.archive_format, choices=archive.ARCHIVE_FORMATS,
         help="what archived tracks are stored as: Apple Lossless, AAC, or (auto) by what the sender sent: "
              "AAC if that was lossy, Apple Lossless otherwise")
+    add("--store", default=defaults.store, metavar="COUNTRY",
+        help="the country, such as de, whose Apple store is asked for the disc and the cover of archived tracks")
     parser.add_argument("--version", action="version", version=__version__)
     add("--verbose", action="store_true",
         help="also log routine events: sender reports, volume steps, listeners, audio statistics")

@@ -30,7 +30,7 @@ sudo apt install ./raumfeld-airplay_*.deb
 That is all: the bridge starts, finds the Raumfeld system on its own and offers one AirPlay
 speaker per room. There are packages for Debian 13 and 12 (which Raspberry Pi OS is based on),
 for arm64 (Raspberry Pi 3 and later with a 64-bit system) and amd64. The package's name says
-which: `raumfeld-airplay_1.2.1+debian13_arm64.deb`.
+which: `raumfeld-airplay_1.3.0+debian13_arm64.deb`.
 
 The package brings its own copies of [shairport-sync](https://github.com/mikebrady/shairport-sync)
 and [nqptp](https://github.com/mikebrady/nqptp) in `/opt/raumfeld-airplay/bin`, and runs both
@@ -74,6 +74,7 @@ OPTIONS="--max-volume 70 --format flac"
 | `--head-start SECONDS` | 2 | How much of the stream the speakers are sent at once when they connect, as their buffer against short stalls. They play that much later than the sender. 0 to 8 |
 | `--archive DIRECTORY` | none | Where every track heard whole is archived; see [Archive](#archive). Recording is on unless switched off over the [API](#api) |
 | `--archive-format auto\|alac\|aac` | auto | What archived tracks are stored as: by what the sender sent, or always the one; see [What is stored](#what-is-stored) |
+| `--store COUNTRY` | us | The country, such as `de`, whose Apple store is asked for the disc and the cover of archived tracks |
 | `--port N` | 8090 | The HTTP port: the speakers' streams, the status and the [API](#api). The bridge announces itself with it |
 | `--verbose` | off | Also log routine events |
 
@@ -94,12 +95,14 @@ DIRECTORY/Artist/Album/NN Title.m4a
 ```
 
 which the Music app on a Mac or an iPhone plays, tagged with title, artist, album, track
-number, disc number (if the sender tells it), genre and composer, with the cover embedded and saved next to it as `cover.jpg`.
+number, disc number, genre and composer, with the cover embedded and saved next to it as `cover.jpg`.
+The Music app doesn't say which disc a song is on, so the bridge asks Apple's public catalogue,
+by the song's ID; the same goes for a cover that wasn't sent.
 Tracks already in the archive, as M4A (also protected M4P from old iTunes
 purchases), FLAC, MP3, Opus, Ogg, AIFF or WAV, are skipped. The layout is the one
 the Music app and iTunes use for their folders, so the archive can share a folder with a library
 exported from them. Tracks that were skipped, seeked in or only partly heard are not kept;
-pausing is fine. There is no archive unless the option is given.
+pausing is fine, except from a sender of the first AirPlay. There is no archive unless the option is given.
 
 Recording can be switched off and on while the bridge runs, over the [API](#api). Switching off
 ends what is being recorded: a track that was not heard to its end leaves nothing behind.
@@ -116,6 +119,9 @@ How it finds where tracks begin: AirPlay doesn't mark that in the audio, but the
 now-playing record says when the current track started and how long it is. Measured on real
 speakers, that start fell into the silence between tracks every time. On gapless albums a cut
 can be off by up to half a second.
+
+A sender of the first AirPlay (`Classic`) has no such record. From one the bridge archives if it
+tells the song's title and its progress.
 
 ### What is stored
 
@@ -265,7 +271,7 @@ curl http://pi.local:8090/api/v1/status
 ```
 
 ```json
-{"version": "1.2.1", "api": 1, "rooms": [
+{"version": "1.3.0", "api": 1, "rooms": [
   {"id": "wohnzimmer", "room": "Wohnzimmer", "port": 7001, "session_open": true, "playing": true,
    "sender": "192.168.0.56", "volume": 61, "yielded": false, "listeners": 1,
    "source_format": "AAC/48000/F24/2", "stream_type": "Buffered",

@@ -6,7 +6,7 @@ import io
 import json
 import unittest
 
-from raumfeld_airplay import archive
+from raumfeld_airplay import archive, catalogue
 from raumfeld_airplay.__main__ import parse
 from raumfeld_airplay.archive import Recorder, Track
 from raumfeld_airplay.streaming import PCM_BYTES_PER_SECOND
@@ -285,6 +285,22 @@ class AudioAheadOfItsTime(unittest.TestCase):
         self.assertEqual(s.kept(), {"Intro": 10.0, "Ting": 10.0})
 
 
+    def test_a_session_s_first_audio_may_come_early(self) -> None:
+        s = Scenario()
+        s.recorder.audio(bytes(int(PCM_BYTES_PER_SECOND * CHUNK)), s.now - 0.25)   # a quarter of a second early
+        s.play(8)
+        assert s.recorder.clock is not None
+        self.assertAlmostEqual(s.recorder.clock, s.now, places=2)
+
+    def test_audio_that_is_late_now_and_then_leaves_the_clock_alone(self) -> None:
+        s = Scenario()
+        for i in range(40):
+            s.now += CHUNK
+            s.recorder.audio(bytes(int(PCM_BYTES_PER_SECOND * CHUNK)), s.now + (0.2 if i % 3 else 0.0))
+        assert s.recorder.clock is not None
+        self.assertAlmostEqual(s.recorder.clock, s.now, places=2)
+
+
 class Records(unittest.TestCase):
     # As busctl printed it on the Pi on 2026-11-22, shortened.
     RECORD = json.dumps({"type": "a{sv}", "data": {
@@ -328,6 +344,120 @@ class Records(unittest.TestCase):
         del data["data"]["kMRMediaRemoteNowPlayingInfoTimestamp"]
         self.assertIsNone(archive.parse_now_playing(json.dumps(data)))
         self.assertIsNone(archive.parse_now_playing("Failed to get property"))
+
+
+class ClassicAirPlay(unittest.TestCase):
+    """The first AirPlay: the song's details, then its first, current and last frame."""
+    FRAME = 4_294_900_000     # what plays at T; the count starts over soon after
+
+    def reports(self, start: float, seconds: float, **details: str) -> archive.SongReports:
+        reports = archive.SongReports()
+        self.tell(reports, start, seconds, **details)
+        reports.report("phbt", f"{self.FRAME}/5000000000", T - 5)
+        return reports
+
+    def tell(self, reports: archive.SongReports, start: float, seconds: float, **details: str) -> None:
+        first = self.FRAME + round((start - T) * 44100)
+        reports.report("mdst", "", T - 5)
+        for code, value in {"minm": "Ting", "asar": "Ezra Collective", "asal": "Live", **details}.items():
+            reports.report(code, value, T - 5)
+        reports.report("mden", "", T - 5)
+        reports.report("prgr", "/".join(str(frame % 2**32) for frame in (first, first, first + round(seconds * 44100))), T - 5)
+
+    def test_a_song_is_placed_in_time_across_the_count_starting_over(self) -> None:
+        for start in (T - 100, T + 1.5, T + 100):
+            t = self.reports(start, 180, astn="4", asdn="2", asdc="5", aeSI="1452536887", caps="4").track(T + 3)
+            assert t is not None
+            self.assertAlmostEqual(t.start, start - 0.1, places=3)   # as the audio is taken to play so much sooner
+            self.assertAlmostEqual(t.duration, 180, places=3)
+            self.assertEqual((t.title, t.artist, t.album, t.number, t.disc, t.discs, t.song, t.playing),
+                             ("Ting", "Ezra Collective", "Live", 4, 2, 5, 1452536887, True))
+
+    def test_it_is_told_once_and_only_when_complete(self) -> None:
+        reports = self.reports(T, 180)
+        self.assertIsNotNone(reports.track(T))
+        self.assertIsNone(reports.track(T))
+        reports.report("mdst", "", 0)
+        reports.report("minm", "Outro", 0)
+        reports.report("mden", "", 0)
+        self.assertIsNone(reports.track(T), "the progress is still the last song's")
+        reports.report("prgr", "0/0/0", 0)
+        self.assertIsNone(reports.track(T), "a station's song has no length")
+        reports.clear()
+        self.tell(reports, T, 180)
+        self.assertIsNone(reports.track(T), "nor is it known yet which frame plays when")
+
+    def test_two_songs_are_cut_where_the_second_begins(self) -> None:
+        s = Scenario()
+        reports = self.reports(T, 30, minm="Intro", astn="1")
+        for title, seconds in (("Intro", 30), ("Outro", 20)):
+            if title == "Outro":
+                self.tell(reports, T + 30, 20, minm=title, astn="2")
+            t = reports.track(s.now)
+            assert t is not None
+            s.recorder.record(t)
+            s.play(seconds)
+        s.play(1)
+        self.assertEqual({w.kept.title: round(w.seconds) for w in s.writers if w.kept}, {"Intro": 30, "Outro": 20})
+
+    def test_a_paused_song_is_not_kept_unless_it_was_over(self) -> None:
+        for heard, kept in ((10, 0), (29, 1)):
+            s = Scenario()
+            reports = self.reports(T, 30)
+            t = reports.track(T)
+            assert t is not None
+            s.recorder.record(t)
+            s.play(heard)
+            self.tell(reports, T, 30, caps="3")
+            t = reports.track(s.now)
+            assert t is not None
+            self.assertFalse(t.playing)
+            s.recorder.paused(s.now)
+            s.play(40)       # the stream goes on, in silence
+            self.assertEqual(sum(w.kept is not None for w in s.writers), kept, heard)
+
+
+    def test_a_paused_song_that_goes_on_is_not_filled_up_with_the_silence(self) -> None:
+        for pause in (3, 25, 60):     # shorter than the rest of the song, and longer
+            s = Scenario()
+            reports = self.reports(T, 30)
+            t = reports.track(T)
+            assert t is not None
+            s.recorder.record(t)
+            s.play(8)
+            s.recorder.paused(s.now)
+            s.play(pause)
+            self.tell(reports, T + pause, 30)
+            self.tell_on(s, reports)
+            s.play(22)
+            self.tell(reports, T + pause + 30, 20, minm="Outro")
+            self.tell_on(s, reports)
+            s.play(21)
+            self.assertEqual([(w.kept.title, round(w.seconds)) for w in s.writers if w.kept], [("Outro", 20)], pause)
+
+    def tell_on(self, s: Scenario, reports: archive.SongReports) -> None:
+        t = reports.track(s.now)
+        assert t is not None
+        s.recorder.record(t)
+
+
+class TheCatalogue(unittest.TestCase):
+    # As the store answered on 2026-12-30, shortened.
+    ANSWER = {"resultCount": 1, "results": [{
+        "wrapperType": "track", "kind": "song", "discCount": 2, "discNumber": 2, "trackNumber": 4,
+        "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/Music114/v4/00028946854921.rgb.jpg/100x100bb.jpg"}]}
+
+    def test_the_disc_and_a_large_cover(self) -> None:
+        self.assertEqual(catalogue.parse(json.dumps(self.ANSWER)), catalogue.Entry(
+            2, 2, "https://is1-ssl.mzstatic.com/image/thumb/Music114/v4/00028946854921.rgb.jpg/1200x1200bb.jpg"))
+
+    def test_an_only_disc_has_no_number_and_an_unknown_song_no_entry(self) -> None:
+        song = {**self.ANSWER["results"][0], "discCount": 1, "discNumber": 1}     # type: ignore[index]
+        entry = catalogue.parse(json.dumps({"results": [song]}))
+        assert entry is not None
+        self.assertEqual((entry.disc, entry.discs), (None, None))
+        for answer in ('{"resultCount":0,"results":[]}', "", "<html>", "[]", '{"results":[1]}'):
+            self.assertIsNone(catalogue.parse(answer), answer)
 
 
 class Files(unittest.TestCase):

@@ -11,7 +11,11 @@ stamped with when it played, and a track gets the audio between its start and it
 next track's start.
 
 A track is kept only if it was heard whole: from its first two seconds to its last two, with
-no seek in between. Pausing is fine. Skipped and seeked tracks are thrown away.
+no seek in between. Pausing is fine, but not with the first AirPlay, whose stream goes on in
+silence. Skipped and seeked tracks are thrown away.
+
+A sender of the first AirPlay has no now-playing record. It tells the song's details, and where
+the song begins and ends in the numbers its audio carries; shairport-sync says when those play.
 
 What a track is stored as follows what the sender sent, which shairport-sync tells: its stream
 is ALAC or AAC, and with AirPlay 2 it can switch between them as it plays. Audio that arrived
@@ -38,7 +42,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Protocol
 
-from . import shairport
+from . import catalogue, shairport
 from .shairport import PIPE_AHEAD
 from .streaming import CHANNELS, PCM_BYTES_PER_SECOND, RATE
 
@@ -64,6 +68,10 @@ START_TOLERANCE = 2.0    # seconds of a track's beginning that may be missing fr
 END_TOLERANCE = 2.0      # seconds of its end
 SEEK_TOLERANCE = 2.0     # a record whose elapsed time is this far off from what was heard means a seek
 WAIT_FOR_RECORD = 10.0   # seconds of audio past a track's end kept while the next track's record is awaited
+# A sender of the first AirPlay is at least so many seconds ahead of what plays: 1.75 is usual, and Penguin's.
+ON_ITS_WAY = 1.0
+CLOCK_CHECK_EVERY = 3.0  # seconds of arrivals the clock is checked against
+CLOCK_ERROR = 0.02       # how wrong it may be
 CLOCK_SLACK = 0.3        # how far the audio's clock may lag behind when audio arrived
 # How long before the sender plays it audio arrives from shairport-sync's pipe. shairport-sync
 # keeps the pipe PIPE_AHEAD (1 s) ahead; measured on the Pi from an archived album, each file
@@ -91,6 +99,7 @@ class Track:
     stamp: float = 0.0        # ... at this time (Unix time, the sender's clock)
     playing: bool = True
     cover: str = ""           # the cover image shairport-sync saved, if any
+    song: int | None = None   # its ID in Apple's store
 
     @property
     def start(self) -> float:
@@ -141,7 +150,68 @@ def parse_now_playing(data: bytes | str) -> Track | None:
                  title=title, artist=artist, album=album, genre=text("Genre"), composer=text("Composer"),
                  number=count("TrackNumber"), disc=count("DiscNumber"), discs=count("TotalDiscCount"),
                  duration=float(duration), elapsed=float(elapsed), stamp=stamp,
-                 playing=not isinstance(rate, (int, float)) or rate > 0, cover=cover_path)
+                 playing=not isinstance(rate, (int, float)) or rate > 0, cover=cover_path,
+                 song=count("iTunesStoreIdentifier"))
+
+
+class SongReports:
+    """The song as a sender of the first AirPlay tells it, in items of the metadata feed: its details, between
+    "mdst" and "mden", and then where it begins and ends in the stream, counted in frames ("prgr"). shairport-sync
+    says when a frame plays ("phbt"), by its own clock."""
+
+    PAUSED = ("2", "3")   # of the play state "caps": stopped, paused
+
+    def __init__(self) -> None:
+        self.clear()
+
+    def clear(self) -> None:
+        """The session is over."""
+        self._arriving: dict[str, str] = {}
+        self._details: dict[str, str] = {}
+        self._span: tuple[int, int] | None = None       # the frames it begins and ends at
+        self._clock: tuple[int, float] | None = None    # a frame, and when it plays (Unix time)
+        self._new = False
+
+    def report(self, code: str, value: str, clock_offset: float) -> None:
+        """An item of the feed. `clock_offset` is what to add to shairport-sync's clock for Unix time."""
+        if code == "mdst":
+            self._arriving = {}
+        elif code == "mden":
+            self._details, self._span, self._new = self._arriving, None, False   # its progress follows
+        elif code == "prgr":
+            begin, _, end = numbers(value, 3)
+            self._span, self._new = (begin, end), begin != end
+        elif code == "phbt":
+            frame, nanoseconds = numbers(value, 2)
+            self._clock = frame, nanoseconds / 1e9 + clock_offset
+        else:
+            self._arriving[code] = value
+
+    def track(self, now: float) -> Track | None:
+        """What was told since this was last asked, once it is complete."""
+        details = self._details
+        if not self._new or not self._span or not self._clock or not details.get("minm"):
+            return None
+        self._new = False
+        (begin, end), (frame, plays) = self._span, self._clock
+        ahead = (begin - frame + 2**31) % 2**32 - 2**31    # the count starts over at 2^32
+        # shairport-sync's clock is right to a hundredth of a second, unlike the records AUDIO_LEAD was measured by.
+        start = plays + ahead / RATE - (PIPE_AHEAD - AUDIO_LEAD)
+
+        def count(code: str) -> int | None:
+            return int(details.get(code, "0")) or None
+
+        artist, album, title = (details.get(code, "") for code in ("asar", "asal", "minm"))
+        return Track(key=details.get("aeSI") or f"{artist}\n{album}\n{title}", title=title, artist=artist, album=album,
+                     genre=details.get("asgn", ""), composer=details.get("ascp", ""), number=count("astn"),
+                     disc=count("asdn"), discs=count("asdc"), duration=(end - begin) % 2**32 / RATE,
+                     elapsed=now - start, stamp=now, playing=details.get("caps") not in self.PAUSED, song=count("aeSI"))
+
+
+def numbers(value: str, count: int) -> list[int]:
+    """The numbers in a text such as "1/2/3"; zeros if it isn't one of so many."""
+    parts = value.strip().split("/")
+    return [int(part) for part in parts] if len(parts) == count and all(map(str.isdecimal, parts)) else [0] * count
 
 
 # ---------------------------------------------------------------- what tracks are stored as
@@ -276,6 +346,9 @@ class Recorder:
     clock: float | None = None          # when the next audio plays, as far as is known
     last_record: tuple[str, float, float] | None = None
     last_owner: tuple[str, float] | None = None   # the track the latest audio was for, and its start then
+    settled_at: float = 0.0             # when the clock is checked next, and by how much the audio was late at least ...
+    least_late: float = 0.0             # ... since it was last checked
+    silent: bool = False                # the sender paused, and what arrives is silence
     lead: float = AUDIO_LEAD            # how much earlier than it plays audio arrives
     preference: str = "auto"            # what kept tracks are stored as: one of ARCHIVE_FORMATS
     source: str = ""                    # the sender's stream as shairport-sync describes it now, if it has
@@ -286,6 +359,7 @@ class Recorder:
         """A now-playing record from the sender."""
         if not track.playing:
             return   # paused, or a track's end reported: the audio says the same
+        self.silent = False
         signature = (track.key, track.stamp, track.elapsed)
         if signature == self.last_record:
             return
@@ -316,6 +390,7 @@ class Recorder:
         for take in self.takes:
             self._finish(take)
         self.takes, self.waiting, self.clock, self.last_record, self.last_owner = [], [], None, None, None
+        self.silent, self.settled_at, self.least_late = False, 0.0, 0.0
 
     def progress(self, take: Take) -> float:
         """How far into its track a take is, in seconds: what was recorded of it, or for a track
@@ -334,6 +409,16 @@ class Recorder:
             self._finish(take)
             self.takes.remove(take)
 
+    def paused(self, now: float) -> None:
+        """The sender paused, but its stream goes on, in silence, as the first AirPlay's does. What it played is no
+        whole track, except for one whose last audio is on its way already."""
+        self.silent, self.waiting = True, []
+        for take in self.takes:
+            if take.state in ("waiting", "recording") and take.track.end > now + ON_ITS_WAY:
+                log.info("not archiving %s: it was paused", describe(take.track))
+                self._drop(take)
+                take.state = "missed"
+
     # --- the audio
 
     def audio(self, pcm: bytes, arrived: float) -> None:
@@ -349,7 +434,16 @@ class Recorder:
             self._shift_for_pause(earliest - self.clock)
             begins = earliest
         else:
+            late = max(earliest - self.clock, 0.0)
             begins = min(max(self.clock, earliest - CLOCK_SLACK), earliest)
+            # One late arrival is a delay on the way. If all are late, the clock is wrong: a session's first audio can
+            # come early.
+            self.least_late = min(self.least_late, late)
+            if arrived >= self.settled_at:
+                if self.settled_at and CLOCK_ERROR < self.least_late <= CLOCK_SLACK:
+                    log.debug("archive: the audio's clock is set forward by %.2f s", self.least_late)
+                    begins = min(begins + self.least_late, earliest)
+                self.settled_at, self.least_late = arrived + CLOCK_CHECK_EVERY, late
         self.clock = begins + seconds
         self._place(begins, pcm)
 
@@ -369,6 +463,8 @@ class Recorder:
             if index is None:
                 later = [take.track.start for take in self.takes if take.track.start > at]
                 if not later:
+                    if self.silent:
+                        return
                     self.waiting.append((at, pcm))   # the next track's record is on its way
                     while self.waiting and at - self.waiting[0][0] > WAIT_FOR_RECORD:
                         self.waiting.pop(0)
@@ -490,9 +586,12 @@ def save_cover(track: Track, directory: str) -> str | None:
         return None
     try:
         with open(track.cover, "rb") as file:
-            data = file.read()
+            return write_cover(file.read(), directory)
     except OSError:
         return None
+
+
+def write_cover(data: bytes, directory: str) -> str | None:
     if not data:
         return None
     path = os.path.join(directory, "cover.png" if data.startswith(b"\x89PNG") else "cover.jpg")
@@ -510,7 +609,8 @@ class FileWriter:
     recording is then copied into the track's file with its tags and cover, which are known
     for certain only by then."""
 
-    def __init__(self, stem: str) -> None:
+    def __init__(self, stem: str, store: str = "us") -> None:
+        self.store = store   # the country whose store is asked for what the sender left out
         self.directory, name = os.path.split(stem)
         self.final = stem + EXTENSION
         self.recording = os.path.join(self.directory, f".{name}{RECORDING}.part")
@@ -567,6 +667,8 @@ class FileWriter:
                 log.error("archive: recording %s failed: %s", self.final, errors.decode(errors="replace").strip()[-300:])
                 return
             cover = save_cover(track, self.directory)
+            if track.song and not (track.disc and cover):
+                track, cover = await self._complete(track, cover)
             tagging = await asyncio.create_subprocess_exec(
                 *tagging_command(self.recording, track, cover, self.tagged, encoding),
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
@@ -584,6 +686,20 @@ class FileWriter:
                     os.remove(leftover)
                 except OSError:
                     pass
+
+    async def _complete(self, track: Track, cover: str | None) -> tuple[Track, str | None]:
+        """Adds the disc and the cover from Apple's catalogue where the sender didn't tell them."""
+        assert track.song
+        entry = await asyncio.to_thread(catalogue.look_up, track.song, self.store)
+        if not entry:
+            log.info("archive: the store (%s) doesn't have %s, song %d", self.store, describe(track), track.song)
+            return track, cover
+        if not track.disc and entry.disc:
+            track = replace(track, disc=entry.disc, discs=entry.discs)
+            log.info("archive: %s is on disc %s, by the store", describe(track), disc_tag(track))
+        if not cover and entry.cover:
+            cover = write_cover(await asyncio.to_thread(catalogue.fetch, entry.cover), self.directory)
+        return track, cover
 
 
 def remove_leftovers(base: str) -> int:

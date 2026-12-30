@@ -176,8 +176,14 @@ class Shairport(unittest.TestCase):
 
     def test_metadata_items(self) -> None:
         feed = shairport.MetadataFeed()
-        data = self.item("clip", "192.168.0.56") + self.item("pbeg") + self.item("mdst") + self.item("paus")
+        data = self.item("clip", "192.168.0.56") + self.item("pbeg") + self.item("snua") + self.item("paus")
         self.assertEqual(feed.feed(data), [("clip", "192.168.0.56"), ("pbeg", ""), ("paus", "")])
+
+    def test_numbers_are_sent_as_binary(self) -> None:
+        data = b"".join(f'<item><type>636f7265</type><code>{code.encode().hex()}</code><length>{len(number)}</length>\n'
+                        f'<data encoding="base64">\n{base64.b64encode(number).decode()}</data></item>\n'.encode()
+                        for code, number in (("asdn", b"\0\2"), ("aeSI", b"\x56\x93\xcf\x37"), ("caps", b"\3")))
+        self.assertEqual(shairport.MetadataFeed().feed(data), [("asdn", "2"), ("aeSI", "1452527415"), ("caps", "3")])
 
     def test_what_the_sender_sends_is_in_the_feed(self) -> None:
         """shairport-sync 5.6.3 sends the stream's type and then its description as a play begins
